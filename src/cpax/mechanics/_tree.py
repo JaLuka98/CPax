@@ -216,10 +216,8 @@ class SpatialTree(NamedTuple):
                     existing_slot = SpatialTree.child_index(positions[existing_particle], parent_center)
                     particle_slot = SpatialTree.child_index(position, parent_center)
 
-                    # child_geometry() for each slot. A Python loop over the four
-                    # slots, not vmap over jnp.arange(4): the vmap version makes
-                    # XLA's CPU compiler fail inside this loop ("Failed to
-                    # translate module to LLVM IR", jax 0.12.0.1).
+                    # child_geometry() for each of the four slots. The slots are
+                    # static, so a Python loop is enough.
                     geometries = [
                         SpatialTree.child_geometry(parent_center, tree.half_width[node], slot) for slot in range(4)
                     ]
