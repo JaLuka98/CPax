@@ -7,6 +7,8 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float
 
+from cpax._validation import positive_integer
+
 
 class TreeStatus(IntEnum):
     """Outcome of building a :class:`SpatialTree`.
@@ -66,19 +68,26 @@ class SpatialTree(NamedTuple):
         root_half_width: Float[Array, ""],
         max_nodes: int,
     ) -> Self:
-        """Allocate a spatial tree containing only the root node."""
+        """Allocate a spatial tree containing only the root node.
+
+        Only shapes, dtypes and ``max_nodes`` are checked here, because they
+        are static. :func:`build_tree` checks the values of the root.
+        """
 
         root_center = jnp.asarray(root_center)
-        root_half_width = jnp.asarray(root_half_width, dtype=root_center.dtype)
 
         # Quadtrees only (decision 7). An octree is a follow-up that only
         # needs to touch child_index(), child_geometry() and this check.
         if root_center.shape != (2,):
             raise ValueError("root_center must have shape (2,): only 2D trees are supported.")
-        dim = root_center.shape[0]
-        if max_nodes < 1:
-            raise ValueError("max_nodes must be positive.")
+        if root_center.dtype.kind != "f":
+            raise TypeError("root_center must be floating-point.")
+        root_half_width = jnp.asarray(root_half_width, dtype=root_center.dtype)
+        if root_half_width.shape != ():
+            raise ValueError("root_half_width must be a scalar.")
+        max_nodes = positive_integer("max_nodes", max_nodes)
 
+        dim = root_center.shape[0]
         n_children = 2**dim
 
         return cls(
@@ -301,18 +310,42 @@ def build_tree(
     max_nodes: int,
     max_depth: int = 16,
 ) -> SpatialTree:
-    """Construct a spatial tree from particle positions."""
+    """Construct a spatial tree from particle positions.
+
+    The root is the closed square of half-width ``root_half_width`` around
+    ``root_center``: a particle on its boundary is inside. The geometry of the
+    tree has the floating dtype of ``positions``.
+
+    Wrong shapes or dtypes and invalid limits raise at trace time. Invalid
+    values cannot raise under ``jit``, so they set the status instead, in this
+    order of priority: ``NON_FINITE_POSITIONS``, ``INVALID_ROOT``,
+    ``PARTICLE_OUTSIDE_ROOT``. Construction then inserts no particle.
+    """
+
+    # Static checks: shapes, dtypes and the limits are known at trace time.
+    positions = jnp.asarray(positions)
+    if positions.ndim != 2 or positions.shape[1] != 2:
+        raise ValueError("positions must have shape (N, 2): only 2D trees are supported.")
+    if positions.dtype.kind != "f":
+        raise TypeError("positions must be floating-point.")
+    max_depth = positive_integer("max_depth", max_depth)
 
     # A module-level function instead of a method: the method never used
     # ``self``, and a tree cannot exist before ``build_tree`` creates it.
     tree = SpatialTree.empty(
-        root_center,
+        jnp.asarray(root_center, dtype=positions.dtype),
         root_half_width,
         max_nodes=max_nodes,
     )
 
-    # TODO: Validate that every particle is inside
-    # the root box and that the configuration is valid.
+    # Value checks become the initial status. A tree whose status is not
+    # SUCCESS inserts nothing, because the insertion loop stops at failure.
+    tree = tree._replace(status=_input_status(positions, tree.center[0], tree.half_width[0]))
+
+    # Without particles, there is nothing to insert. The loop body cannot
+    # even be traced then: it indexes into the empty positions array.
+    if positions.shape[0] == 0:
+        return tree
 
     def body(i: int, current: SpatialTree) -> SpatialTree:
         return current.insert_particle(
@@ -322,3 +355,27 @@ def build_tree(
         )
 
     return jax.lax.fori_loop(0, positions.shape[0], body, tree)
+
+
+def _input_status(positions: jax.Array, root_center: jax.Array, root_half_width: jax.Array) -> jax.Array:
+    """Return the status code of the first invalid input value, or ``SUCCESS``."""
+
+    non_finite_positions = ~jnp.all(jnp.isfinite(positions))
+    invalid_root = ~(jnp.all(jnp.isfinite(root_center)) & jnp.isfinite(root_half_width) & (root_half_width > 0))
+    # The root square is closed: |x - c| == h is still inside.
+    outside_root = jnp.any(jnp.abs(positions - root_center) > root_half_width)
+
+    # jnp.select takes the first true condition, so the order sets the
+    # priority. Non-finite positions come first: a root derived from them
+    # (as in BarnesHutGravity) is not finite either, but the positions are
+    # the cause. "Outside" has no meaning without a valid root.
+    status = jnp.select(
+        [non_finite_positions, invalid_root, outside_root],
+        [
+            int(TreeStatus.NON_FINITE_POSITIONS),
+            int(TreeStatus.INVALID_ROOT),
+            int(TreeStatus.PARTICLE_OUTSIDE_ROOT),
+        ],
+        default=int(TreeStatus.SUCCESS),
+    )
+    return status.astype(jnp.int32)
