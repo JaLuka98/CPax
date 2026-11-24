@@ -71,9 +71,11 @@ class SpatialTree(NamedTuple):
         root_center = jnp.asarray(root_center)
         root_half_width = jnp.asarray(root_half_width, dtype=root_center.dtype)
 
+        # Quadtrees only (decision 7). An octree is a follow-up that only
+        # needs to touch child_index(), child_geometry() and this check.
+        if root_center.shape != (2,):
+            raise ValueError("root_center must have shape (2,): only 2D trees are supported.")
         dim = root_center.shape[0]
-        if dim not in (2, 3):
-            raise ValueError("Only 2D and 3D are supported.")
         if max_nodes < 1:
             raise ValueError("max_nodes must be positive.")
 
@@ -88,34 +90,48 @@ class SpatialTree(NamedTuple):
             status=jnp.array(TreeStatus.SUCCESS, dtype=jnp.int32),
         )
 
+    # child_index() and child_geometry() are the only code that encodes the
+    # child ordering (decision 8); insert_particle() uses both. They are
+    # static because they depend only on their arguments, not on a tree.
+
+    @staticmethod
     def child_index(
-        self,
         position: jax.Array,
         center: jax.Array,
     ) -> jax.Array:
-        """Return the child slot containing position."""
+        """Return the child slot of the cell centred at ``center`` that contains ``position``.
 
-        # Each coordinate contributes one binary bit.
-        # A coordinate exactly on a splitting plane goes
-        # to the positive side.
-        bits = (position >= center).astype(jnp.int32)
-        weights = 1 << jnp.arange(position.shape[0])
+        Slots are ordered upper-left (0), upper-right (1), lower-left (2) and
+        lower-right (3). A point on the vertical splitting line goes right and
+        a point on the horizontal splitting line goes up, so each point of the
+        closed parent square lies in the closed square of its child.
+        """
 
-        return jnp.sum(bits * weights)
+        # Bit 0 of the slot means "right", bit 1 means "lower".
+        is_right = position[0] >= center[0]
+        is_lower = position[1] < center[1]
 
+        return is_right.astype(jnp.int32) + 2 * is_lower.astype(jnp.int32)
+
+    @staticmethod
     def child_geometry(
         center: jax.Array,
         half_width: jax.Array,
         slot: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
-        """Return the centre and half-width of a child."""
+        """Return the centre and half-width of the child in ``slot``.
 
-        dim = center.shape[0]
-        bits = (slot >> jnp.arange(dim)) & 1
+        This is the inverse of :meth:`child_index`: the centre of the child
+        lies in ``slot``.
+        """
 
-        signs = jnp.where(bits == 1, 1.0, -1.0)
+        # Decode the bits of child_index(): right is +x, lower is -y.
+        is_right = slot & 1
+        is_lower = (slot >> 1) & 1
+        direction = jnp.stack([2 * is_right - 1, 1 - 2 * is_lower])
+
         child_half_width = half_width / 2
-        child_center = center + signs * child_half_width
+        child_center = center + direction * child_half_width
 
         return child_center, child_half_width
 
@@ -146,12 +162,6 @@ class SpatialTree(NamedTuple):
             jnp.array(False),
         )
 
-        def determine_quadrant(position, center):
-            is_right = position[0] >= center[0]
-            is_lower = position[1] < center[1]
-
-            return is_right.astype(jnp.int32) + 2 * is_lower.astype(jnp.int32)
-
         def condition(state):
             tree, node_index, depth, particle_to_insert, done = state
 
@@ -168,7 +178,7 @@ class SpatialTree(NamedTuple):
             def descend(state):
                 tree, node_index, depth, particle_to_insert, done = state
 
-                quadrant = determine_quadrant(positions[particle_index], tree.center[node_index])
+                quadrant = SpatialTree.child_index(positions[particle_index], tree.center[node_index])
                 child_index = tree.children[node_index, quadrant]
 
                 return tree, child_index, depth + 1, particle_to_insert, done
@@ -189,12 +199,15 @@ class SpatialTree(NamedTuple):
                 def subdivide(state):
                     tree, node_index, depth, particle_to_insert, done = state
 
+                    # The four children are appended in slot order: the child in
+                    # slot s is node first_child + s.
                     first_child = tree.num_nodes
                     new_child_indices = first_child + jnp.arange(4)
                     existing_particle_index = tree.particle_index[node_index]
                     existing_position = positions[existing_particle_index]
-                    quadrant_existing = determine_quadrant(existing_position, tree.center[node_index])
-                    quadrant_new = determine_quadrant(positions[particle_to_insert], tree.center[node_index])
+                    parent_center = tree.center[node_index]
+                    quadrant_existing = SpatialTree.child_index(existing_position, parent_center)
+                    quadrant_new = SpatialTree.child_index(positions[particle_to_insert], parent_center)
                     # The parent now points to its four children.
                     new_children = tree.children.at[node_index].set(new_child_indices)
 
@@ -214,22 +227,19 @@ class SpatialTree(NamedTuple):
                     # With places here we mean indices
                     # Waht is left to do: Update node centres and the half widths.
 
-                    # This array is needed to translate the centers and half widths appropriately (four directions)
-                    offsets = jnp.array(
-                        [
-                            [-1, 1],
-                            [1, 1],
-                            [-1, -1],
-                            [1, -1],
-                        ]
-                    )
+                    # child_geometry() for each slot. A Python loop over the four
+                    # slots, not vmap over jnp.arange(4): the vmap version makes
+                    # XLA's CPU compiler fail inside this loop ("Failed to
+                    # translate module to LLVM IR", jax 0.12.0.1).
+                    geometries = [
+                        SpatialTree.child_geometry(parent_center, tree.half_width[node_index], slot)
+                        for slot in range(4)
+                    ]
+                    child_centers = jnp.stack([center for center, _ in geometries])
+                    child_half_widths = jnp.stack([half_width for _, half_width in geometries])
 
-                    parent_center = tree.center[node_index]
-                    parent_half_width = tree.half_width[node_index]
-                    child_half_width = parent_half_width / 2
-
-                    updated_centers = tree.center.at[new_child_indices].set(parent_center + child_half_width * offsets)
-                    updated_half_widths = tree.half_width.at[new_child_indices].set(child_half_width)
+                    updated_centers = tree.center.at[new_child_indices].set(child_centers)
+                    updated_half_widths = tree.half_width.at[new_child_indices].set(child_half_widths)
 
                     tree = tree._replace(center=updated_centers, half_width=updated_half_widths)
 
