@@ -126,11 +126,17 @@ class SpatialTree(NamedTuple):
         *,
         max_depth: int,
     ) -> Self:
-        """Insert one particle, subdividing occupied leaves."""
+        """Insert one particle, subdividing occupied leaves.
 
-        # Still todo in this function:
-        # Check whether we reached max depth, in that case, fail
-        # Do something about potential collisions at the same point
+        The root has depth 0, and ``max_depth`` is the depth of the deepest
+        node that may be created. If the particle cannot be placed within
+        ``max_depth`` or the node capacity, the status records the cause and
+        the tree is otherwise left unchanged.
+        """
+
+        # Coincident particles are not handled specially: they share every
+        # cell, so they fail with MAX_DEPTH_EXCEEDED (or with
+        # NODE_CAPACITY_EXCEEDED if the nodes run out first).
 
         initial_state = (
             self,
@@ -149,7 +155,10 @@ class SpatialTree(NamedTuple):
         def condition(state):
             tree, node_index, depth, particle_to_insert, done = state
 
-            return (~done) & (depth < max_depth) & (~tree.failed)
+            # Run until the particle is placed or construction has failed. The
+            # depth limit is checked before each subdivision (see handle_leaf):
+            # ending the loop at max_depth would drop the particle silently.
+            return (~done) & (~tree.failed)
 
         def body(state):
             tree, node_index, depth, particle_to_insert, done = state
@@ -228,10 +237,33 @@ class SpatialTree(NamedTuple):
 
                     return tree, child_new, depth + 1, particle_to_insert, done
 
+                def fail(state):
+                    tree, node_index, depth, particle_to_insert, done = state
+
+                    # At max_depth, more nodes would not help, so the depth
+                    # failure takes precedence when both limits are reached.
+                    status = jnp.where(
+                        depth >= max_depth,
+                        int(TreeStatus.MAX_DEPTH_EXCEEDED),
+                        int(TreeStatus.NODE_CAPACITY_EXCEEDED),
+                    ).astype(tree.status.dtype)
+
+                    return tree._replace(status=status), node_index, depth, particle_to_insert, done
+
+                # A subdivision creates four children one level deeper, so check
+                # both limits before writing anything. JAX does not raise on
+                # out-of-bounds indices: an unchecked subdivision beyond max_nodes
+                # would drop its writes and lose particles without an error.
+                max_nodes = tree.children.shape[0]
+                can_subdivide = (depth < max_depth) & (tree.num_nodes + 4 <= max_nodes)
+
+                def subdivide_or_fail(state):
+                    return jax.lax.cond(can_subdivide, subdivide, fail, state)
+
                 return jax.lax.cond(
                     is_empty,
                     insert_here,
-                    subdivide,
+                    subdivide_or_fail,
                     state,
                 )
 
