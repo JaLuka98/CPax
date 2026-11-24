@@ -100,6 +100,7 @@ select = [
 "src/cpax/__init__.py" = ["F401"]
 # jaxtyping shape strings such as " segment" are not forward references.
 "src/cpax/analysis/_result.py" = ["F722"]
+"src/cpax/mechanics/_tree.py" = ["F722"]
 
 [tool.ruff.format]
 quote-style = "double"
