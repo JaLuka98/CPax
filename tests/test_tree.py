@@ -1,0 +1,460 @@
+"""Construction tests for the 2D spatial tree of the Barnes-Hut force calculation."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from cpax.mechanics._tree import SpatialTree, TreeStatus, build_tree
+
+# Unless a test says otherwise, the root is the square [-1, 1]^2. Its centre and
+# half-width are dyadic, so every child centre and half-width down to depth ~20
+# is exact in float32, and the geometry checks below can demand exact equality.
+ROOT_CENTER = (0.0, 0.0)
+ROOT_HALF_WIDTH = 1.0
+
+# Direction of each child centre from its parent centre, by child slot:
+# upper-left (0), upper-right (1), lower-left (2), lower-right (3).
+SLOT_DIRECTIONS = np.array([[-1, 1], [1, 1], [-1, -1], [1, -1]])
+
+# One particle in each quadrant of the root, deliberately not in slot order.
+QUADRANT_POSITIONS = [[0.5, -0.5], [-0.5, 0.5], [0.5, 0.5], [-0.5, -0.5]]
+
+# The smallest cell that contains both particles is [0, 0.25]^2 at depth 3,
+# so they are separated by four subdivisions into leaves at depth 4.
+CLOSE_PAIR = [[0.1, 0.1], [0.2, 0.2]]
+CLOSE_PAIR_DEPTH = 4
+CLOSE_PAIR_NODES = 1 + 4 * CLOSE_PAIR_DEPTH
+
+COINCIDENT_PAIR = [[0.3, -0.2], [0.3, -0.2]]
+
+
+def build(
+    positions,
+    *,
+    root_center=ROOT_CENTER,
+    root_half_width=ROOT_HALF_WIDTH,
+    max_nodes=256,
+    max_depth=16,
+):
+    """Build a float32 tree with generous default limits."""
+    return build_tree(
+        jnp.asarray(np.asarray(positions, dtype=np.float32).reshape(-1, 2)),
+        jnp.asarray(root_center, dtype=jnp.float32),
+        jnp.asarray(root_half_width, dtype=jnp.float32),
+        max_nodes=max_nodes,
+        max_depth=max_depth,
+    )
+
+
+def assert_valid_tree(tree, positions, *, atol=0.0):
+    """Check the invariants of a successful build and return each particle's leaf.
+
+    The walk starts at the root and checks that every allocated node is reached
+    exactly once, that children partition their parent and have higher indices,
+    and that every particle lies in exactly one leaf, inside its closed square.
+    ``atol`` allows for rounding of the child centres when the root is not dyadic.
+    """
+    assert int(tree.status) == TreeStatus.SUCCESS
+    assert not bool(tree.failed)
+
+    children = np.asarray(tree.children)
+    particle_index = np.asarray(tree.particle_index)
+    # float64 copies make the geometry checks themselves free of rounding.
+    center = np.asarray(tree.center, dtype=np.float64)
+    half_width = np.asarray(tree.half_width, dtype=np.float64)
+    positions = np.asarray(positions, dtype=np.float64).reshape(-1, 2)
+    num_nodes = int(tree.num_nodes)
+    assert 1 <= num_nodes <= children.shape[0]
+
+    # Nodes beyond num_nodes are never written.
+    np.testing.assert_array_equal(children[num_nodes:], -1)
+    np.testing.assert_array_equal(particle_index[num_nodes:], -1)
+
+    visits = np.zeros(num_nodes, dtype=int)
+    leaf_of_particle = {}
+    stack = [0]
+    while stack:
+        node = stack.pop()
+        visits[node] += 1
+        node_children = children[node]
+        if np.all(node_children == -1):
+            particle = int(particle_index[node])
+            if particle != -1:
+                assert particle not in leaf_of_particle, f"particle {particle} is stored twice"
+                leaf_of_particle[particle] = node
+                assert np.all(np.abs(positions[particle] - center[node]) <= half_width[node] + atol)
+        else:
+            assert np.all(node_children != -1), "a node has some but not all children"
+            assert particle_index[node] == -1, "an internal node holds a particle"
+            assert np.all((node_children > node) & (node_children < num_nodes))
+            np.testing.assert_array_equal(half_width[node_children], half_width[node] / 2)
+            np.testing.assert_allclose(
+                center[node_children],
+                center[node] + SLOT_DIRECTIONS * half_width[node] / 2,
+                rtol=0.0,
+                atol=atol,
+            )
+            stack.extend(node_children.tolist())
+    np.testing.assert_array_equal(visits, 1)
+    assert sorted(leaf_of_particle) == list(range(len(positions)))
+
+    # A node is only subdivided to separate particles, so every internal node
+    # contains at least two. Children have higher indices than their parent,
+    # so a reverse sweep sees all children before their parent.
+    count = (particle_index[:num_nodes] != -1).astype(int)
+    for node in reversed(range(num_nodes)):
+        if children[node, 0] != -1:
+            count[node] = count[children[node]].sum()
+            assert count[node] >= 2
+    assert count[0] == len(positions)
+
+    return leaf_of_particle
+
+
+def assert_in_bounds(tree):
+    """Check that a (possibly failed) tree is in bounds and return its particles.
+
+    Every child index points to an allocated node, nothing beyond ``num_nodes``
+    is written, and no particle is stored twice.
+    """
+    children = np.asarray(tree.children)
+    particle_index = np.asarray(tree.particle_index)
+    num_nodes = int(tree.num_nodes)
+    assert 1 <= num_nodes <= children.shape[0]
+    assert np.all((children == -1) | ((children > 0) & (children < num_nodes)))
+    np.testing.assert_array_equal(children[num_nodes:], -1)
+    np.testing.assert_array_equal(particle_index[num_nodes:], -1)
+    stored = particle_index[particle_index != -1].tolist()
+    assert len(stored) == len(set(stored)), "a particle is stored twice"
+    return set(stored)
+
+
+# Child ordering and geometry (decision 8)
+
+
+@pytest.mark.parametrize(
+    ("position", "slot"),
+    [
+        ((-0.5, 0.5), 0),
+        ((0.5, 0.5), 1),
+        ((-0.5, -0.5), 2),
+        ((0.5, -0.5), 3),
+        # A point on a vertical splitting line goes right, on a horizontal one up.
+        ((0.0, 0.0), 1),
+        ((0.0, 0.5), 1),
+        ((0.0, -0.5), 3),
+        ((0.5, 0.0), 1),
+        ((-0.5, 0.0), 0),
+    ],
+)
+def test_child_index_ordering_and_splitting_lines(position, slot):
+    assert int(SpatialTree.child_index(jnp.asarray(position), jnp.zeros(2))) == slot
+
+
+@pytest.mark.parametrize("slot", range(4))
+def test_child_geometry_matches_child_index(slot):
+    center = jnp.asarray([1.0, -2.0])
+    child_center, child_half_width = SpatialTree.child_geometry(center, jnp.asarray(0.5), jnp.asarray(slot))
+    np.testing.assert_array_equal(child_center, [1.0, -2.0] + 0.25 * SLOT_DIRECTIONS[slot])
+    assert float(child_half_width) == 0.25
+    assert int(SpatialTree.child_index(child_center, center)) == slot
+
+
+# Construction
+
+
+def test_empty_input_has_only_the_root():
+    tree = build(np.zeros((0, 2)))
+    assert int(tree.status) == TreeStatus.SUCCESS
+    assert int(tree.num_nodes) == 1
+    np.testing.assert_array_equal(tree.children, -1)
+    np.testing.assert_array_equal(tree.particle_index, -1)
+    np.testing.assert_array_equal(tree.center[0], ROOT_CENTER)
+    assert float(tree.half_width[0]) == ROOT_HALF_WIDTH
+
+
+def test_one_particle_is_stored_in_the_root():
+    tree = build([[0.25, -0.5]])
+    assert assert_valid_tree(tree, [[0.25, -0.5]]) == {0: 0}
+    assert int(tree.num_nodes) == 1
+
+
+def test_one_particle_per_quadrant_needs_one_subdivision():
+    tree = build(QUADRANT_POSITIONS)
+    assert_valid_tree(tree, QUADRANT_POSITIONS)
+    assert int(tree.num_nodes) == 5
+    # Slots 0-3 of the root hold the upper-left, upper-right, lower-left and
+    # lower-right particle.
+    np.testing.assert_array_equal(tree.particle_index[tree.children[0]], [1, 2, 3, 0])
+
+
+def test_close_pair_needs_several_subdivisions():
+    tree = build(CLOSE_PAIR)
+    leaves = assert_valid_tree(tree, CLOSE_PAIR)
+    assert int(tree.num_nodes) == CLOSE_PAIR_NODES
+    np.testing.assert_array_equal(np.asarray(tree.half_width)[[leaves[0], leaves[1]]], 2.0**-CLOSE_PAIR_DEPTH)
+
+
+def test_points_on_splitting_lines_and_root_boundary():
+    positions = [
+        [0.0, 0.0],  # Root centre: upper-right.
+        [0.0, -1.0],  # Vertical splitting line and lower root edge: lower-right.
+        [-1.0, 0.0],  # Horizontal splitting line and left root edge: upper-left.
+        [-1.0, -1.0],  # Lower-left corner of the root.
+    ]
+    tree = build(positions)
+    assert_valid_tree(tree, positions)
+    np.testing.assert_array_equal(tree.particle_index[tree.children[0]], [2, 0, 3, 1])
+
+
+@pytest.mark.parametrize("corner", [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)])
+def test_root_square_is_closed(corner):
+    positions = [corner, (0.0, 0.0)]
+    assert_valid_tree(build(positions), positions)
+
+
+@pytest.mark.parametrize("distribution", ["uniform", "gaussian"])
+@pytest.mark.parametrize("seed", range(3))
+def test_random_configurations_satisfy_tree_invariants(distribution, seed):
+    rng = np.random.default_rng(seed)
+    if distribution == "uniform":
+        positions = rng.uniform(-1.0, 1.0, size=(200, 2))
+    else:
+        positions = np.clip(rng.normal(0.0, 0.1, size=(200, 2)), -1.0, 1.0)
+    positions = positions.astype(np.float32)
+    assert_valid_tree(build(positions, max_nodes=2048, max_depth=20), positions)
+
+
+def test_invariants_hold_for_a_non_dyadic_root():
+    rng = np.random.default_rng(3)
+    root_center = np.array([0.3, -0.7])
+    root_half_width = 2.5
+    positions = (root_center + rng.uniform(-root_half_width, root_half_width, size=(200, 2))).astype(np.float32)
+    tree = build(positions, root_center=root_center, root_half_width=root_half_width, max_nodes=2048)
+    # Child centres are rounded, so a point next to a splitting line may lie
+    # outside its leaf by an ulp of the coordinates.
+    assert_valid_tree(tree, positions, atol=4 * np.finfo(np.float32).eps * 3.2)
+
+
+def test_tree_geometry_does_not_depend_on_insertion_order():
+    rng = np.random.default_rng(4)
+    positions = rng.uniform(-1.0, 1.0, size=(100, 2)).astype(np.float32)
+    permutation = rng.permutation(len(positions))
+    tree = build(positions, max_nodes=1024)
+    permuted = build(positions[permutation], max_nodes=1024)
+    leaves = assert_valid_tree(tree, positions)
+    permuted_leaves = assert_valid_tree(permuted, positions[permutation])
+
+    def cells(tree):
+        """Return the sorted (x, y, half-width) of all allocated nodes."""
+        n = int(tree.num_nodes)
+        return sorted(map(tuple, np.column_stack([tree.center[:n], tree.half_width[:n]]).tolist()))
+
+    assert cells(tree) == cells(permuted)
+    for new, old in enumerate(permutation):
+        np.testing.assert_array_equal(permuted.center[permuted_leaves[new]], tree.center[leaves[old]])
+        assert permuted.half_width[permuted_leaves[new]] == tree.half_width[leaves[old]]
+
+
+# Failures during construction (decision 11)
+
+
+@pytest.mark.parametrize(
+    ("max_depth", "status"),
+    [(CLOSE_PAIR_DEPTH, TreeStatus.SUCCESS), (CLOSE_PAIR_DEPTH - 1, TreeStatus.MAX_DEPTH_EXCEEDED)],
+)
+def test_max_depth_is_the_depth_of_the_deepest_allowed_node(max_depth, status):
+    tree = build(CLOSE_PAIR, max_depth=max_depth)
+    assert int(tree.status) == status
+    if status == TreeStatus.SUCCESS:
+        assert_valid_tree(tree, CLOSE_PAIR)
+    else:
+        # The second particle could not be placed, and the status says so.
+        assert assert_in_bounds(tree) == {0}
+
+
+@pytest.mark.parametrize(
+    ("max_nodes", "status"),
+    [(CLOSE_PAIR_NODES, TreeStatus.SUCCESS), (CLOSE_PAIR_NODES - 1, TreeStatus.NODE_CAPACITY_EXCEEDED)],
+)
+def test_max_nodes_is_the_node_capacity(max_nodes, status):
+    tree = build(CLOSE_PAIR, max_nodes=max_nodes)
+    assert int(tree.status) == status
+    if status == TreeStatus.SUCCESS:
+        assert_valid_tree(tree, CLOSE_PAIR)
+    else:
+        assert assert_in_bounds(tree) == {0}
+
+
+def test_coincident_particles_report_the_depth_failure():
+    max_depth = 5
+    tree = build(COINCIDENT_PAIR, max_depth=max_depth, max_nodes=1 + 4 * max_depth)
+    assert int(tree.status) == TreeStatus.MAX_DEPTH_EXCEEDED
+    assert bool(tree.failed)
+    # Every allowed level was subdivided before giving up, and the first
+    # particle is still in the tree.
+    assert int(tree.num_nodes) == 1 + 4 * max_depth
+    assert assert_in_bounds(tree) == {0}
+
+
+def test_depth_failure_takes_precedence_over_capacity():
+    # The second subdivision would exceed both limits. More nodes would not
+    # help, so the status names the depth.
+    tree = build(COINCIDENT_PAIR, max_depth=1, max_nodes=5)
+    assert int(tree.status) == TreeStatus.MAX_DEPTH_EXCEEDED
+
+
+def test_too_few_nodes_reports_the_capacity_failure_without_writing_out_of_bounds():
+    tree = build(QUADRANT_POSITIONS, max_nodes=4)
+    assert int(tree.status) == TreeStatus.NODE_CAPACITY_EXCEEDED
+    assert bool(tree.failed)
+    assert int(tree.num_nodes) == 1
+    assert assert_in_bounds(tree) == {0}
+
+
+def test_construction_stops_at_the_first_failure():
+    positions = [*COINCIDENT_PAIR, [-0.5, 0.5]]
+    tree = build(positions, max_depth=3)
+    assert int(tree.status) == TreeStatus.MAX_DEPTH_EXCEEDED
+    # The third particle is not inserted after the failure.
+    assert assert_in_bounds(tree) == {0}
+
+
+# Input validation (decision 10)
+
+
+@pytest.mark.parametrize("shape", [(3,), (3, 1), (3, 3), (3, 2, 1)])
+def test_positions_must_have_shape_n_by_2(shape):
+    with pytest.raises(ValueError, match="positions"):
+        build_tree(jnp.zeros(shape), jnp.zeros(2), 1.0, max_nodes=16)
+
+
+def test_positions_must_be_floating_point():
+    with pytest.raises(TypeError, match="positions"):
+        build_tree(jnp.zeros((3, 2), dtype=jnp.int32), jnp.zeros(2), 1.0, max_nodes=16)
+
+
+@pytest.mark.parametrize("shape", [(1,), (3,), (2, 1)])
+def test_root_center_must_be_two_dimensional(shape):
+    with pytest.raises(ValueError, match="root_center"):
+        build_tree(jnp.zeros((3, 2)), jnp.zeros(shape), 1.0, max_nodes=16)
+    with pytest.raises(ValueError, match="root_center"):
+        SpatialTree.empty(jnp.zeros(shape), 1.0, 16)
+
+
+def test_root_half_width_must_be_scalar():
+    with pytest.raises(ValueError, match="root_half_width"):
+        build_tree(jnp.zeros((3, 2)), jnp.zeros(2), jnp.ones(2), max_nodes=16)
+
+
+@pytest.mark.parametrize("name", ["max_nodes", "max_depth"])
+@pytest.mark.parametrize("value", [0, -1, True, 2.0])
+def test_limits_must_be_positive_integers(name, value):
+    limits = {"max_nodes": 16, "max_depth": 4, name: value}
+    with pytest.raises(ValueError, match=name):
+        build_tree(jnp.zeros((3, 2)), jnp.zeros(2), 1.0, **limits)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_non_finite_positions_give_their_own_status(value):
+    tree = build([[0.0, 0.0], [value, 0.5]])
+    assert int(tree.status) == TreeStatus.NON_FINITE_POSITIONS
+    # Construction does not start: no particle is inserted.
+    assert int(tree.num_nodes) == 1
+    assert assert_in_bounds(tree) == set()
+
+
+@pytest.mark.parametrize(
+    ("root_center", "root_half_width"),
+    [
+        ((0.0, 0.0), 0.0),
+        ((0.0, 0.0), -1.0),
+        ((0.0, 0.0), np.nan),
+        ((0.0, 0.0), np.inf),
+        ((np.nan, 0.0), 1.0),
+        ((0.0, np.inf), 1.0),
+    ],
+)
+def test_invalid_root_gives_its_own_status(root_center, root_half_width):
+    tree = build([[0.0, 0.0]], root_center=root_center, root_half_width=root_half_width)
+    assert int(tree.status) == TreeStatus.INVALID_ROOT
+    assert assert_in_bounds(tree) == set()
+
+
+@pytest.mark.parametrize(
+    "position",
+    [
+        (np.nextafter(np.float32(1.0), np.float32(2.0)), 0.0),
+        (0.0, -np.nextafter(np.float32(1.0), np.float32(2.0))),
+        (5.0, 5.0),
+    ],
+)
+def test_particle_outside_root_gives_its_own_status(position):
+    tree = build([[0.0, 0.0], position])
+    assert int(tree.status) == TreeStatus.PARTICLE_OUTSIDE_ROOT
+    assert assert_in_bounds(tree) == set()
+
+
+def test_input_status_priority():
+    # Non-finite positions come first: a root derived from such positions
+    # (stage 2) is not finite either, and the cause is the positions.
+    tree = build([[np.nan, 0.0]], root_half_width=-1.0)
+    assert int(tree.status) == TreeStatus.NON_FINITE_POSITIONS
+    # Without a valid root, "outside" has no meaning.
+    tree = build([[5.0, 0.0]], root_half_width=-1.0)
+    assert int(tree.status) == TreeStatus.INVALID_ROOT
+
+
+# JAX transformations and precision
+
+
+def test_build_tree_under_jit_matches_eager_and_reports_status():
+    build_jit = jax.jit(build_tree, static_argnames=("max_nodes", "max_depth"))
+    rng = np.random.default_rng(5)
+    positions = jnp.asarray(rng.uniform(-1.0, 1.0, size=(50, 2)), dtype=jnp.float32)
+    root_center = jnp.zeros(2)
+    eager = build_tree(positions, root_center, 1.0, max_nodes=512, max_depth=16)
+    jitted = build_jit(positions, root_center, 1.0, max_nodes=512, max_depth=16)
+    jax.tree.map(np.testing.assert_array_equal, jitted, eager)
+
+    # Data-dependent failures are status codes, not exceptions, under jit.
+    non_finite = build_jit(positions.at[3, 1].set(jnp.nan), root_center, 1.0, max_nodes=512, max_depth=16)
+    assert int(non_finite.status) == TreeStatus.NON_FINITE_POSITIONS
+    too_deep = build_jit(jnp.asarray(CLOSE_PAIR), root_center, 1.0, max_nodes=512, max_depth=CLOSE_PAIR_DEPTH - 1)
+    assert int(too_deep.status) == TreeStatus.MAX_DEPTH_EXCEEDED
+
+
+def test_build_tree_under_vmap_matches_individual_builds():
+    configurations = np.asarray([QUADRANT_POSITIONS[:2], CLOSE_PAIR, COINCIDENT_PAIR], dtype=np.float32)
+
+    def build_one(positions):
+        return build_tree(positions, jnp.zeros(2), 1.0, max_nodes=64, max_depth=6)
+
+    trees = jax.vmap(build_one)(jnp.asarray(configurations))
+    np.testing.assert_array_equal(
+        trees.status, [TreeStatus.SUCCESS, TreeStatus.SUCCESS, TreeStatus.MAX_DEPTH_EXCEEDED]
+    )
+    for k, positions in enumerate(configurations):
+        single = build_one(jnp.asarray(positions))
+        jax.tree.map(lambda batched, one, k=k: np.testing.assert_array_equal(batched[k], one), trees, single)
+
+
+def test_tree_geometry_has_the_dtype_of_the_positions():
+    rng = np.random.default_rng(6)
+    with jax.enable_x64(True):
+        positions = jnp.asarray(rng.uniform(-1.0, 1.0, size=(50, 2)), dtype=jnp.float64)
+        tree = build_tree(positions, jnp.zeros(2, dtype=jnp.float64), 1.0, max_nodes=512)
+        assert tree.center.dtype == jnp.float64
+        assert tree.half_width.dtype == jnp.float64
+        assert tree.children.dtype == jnp.int32
+        assert tree.particle_index.dtype == jnp.int32
+        assert tree.status.dtype == jnp.int32
+        assert_valid_tree(tree, positions)
+
+        coincident = build_tree(jnp.asarray(COINCIDENT_PAIR, dtype=jnp.float64), jnp.zeros(2), 1.0, max_nodes=512)
+        assert int(coincident.status) == TreeStatus.MAX_DEPTH_EXCEEDED
+
+        # A float64 root does not promote a float32 tree.
+        single = build_tree(positions.astype(jnp.float32), jnp.zeros(2, dtype=jnp.float64), 1.0, max_nodes=512)
+        assert single.center.dtype == jnp.float32
