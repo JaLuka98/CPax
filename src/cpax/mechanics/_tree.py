@@ -1,4 +1,6 @@
+"""Flat-array quadtree for Barnes-Hut force calculations."""
 
+from enum import IntEnum
 from typing import NamedTuple
 
 import jax
@@ -8,9 +10,26 @@ from jaxtyping import Array, Float
 
 from typing import Self
 
-import matplotlib.pyplot as plt
 
-import numpy as np
+class TreeStatus(IntEnum):
+    """Outcome of building a :class:`SpatialTree`.
+
+    Construction stops at the first failure, so the status names exactly one
+    cause. Like :class:`cpax.results.SolutionStatus`, the code is stored as an
+    integer array, so that it can be inspected under JAX transformations.
+    """
+
+    SUCCESS = 0
+    # Subdividing a leaf needs four more nodes than ``max_nodes`` allows.
+    NODE_CAPACITY_EXCEEDED = 1
+    # Two particles share a leaf at ``max_depth``, for example coincident particles.
+    MAX_DEPTH_EXCEEDED = 2
+    # A particle coordinate is NaN or infinite.
+    NON_FINITE_POSITIONS = 3
+    # The root centre is not finite, or its half-width is not positive and finite.
+    INVALID_ROOT = 4
+    # A particle lies outside the closed root square.
+    PARTICLE_OUTSIDE_ROOT = 5
 
 
 class SpatialTree(NamedTuple):
@@ -31,11 +50,18 @@ class SpatialTree(NamedTuple):
     # Number of allocated nodes, including the root.
     num_nodes: jax.Array
 
-    # Indicates that construction could not be completed.
-    failed: jax.Array
-    
+    # Integer TreeStatus code; anything but SUCCESS means that construction
+    # could not be completed. It replaces the Boolean ``failed`` field, so
+    # that a failure also names its cause.
+    status: jax.Array
+
     # Note: Think about whether jax.typing or jaxtyping is appropriate?
-    
+
+    @property
+    def failed(self) -> jax.Array:
+        """Whether construction stopped before every particle was inserted."""
+        return jnp.not_equal(self.status, int(TreeStatus.SUCCESS))
+
     @classmethod
     def empty(
         cls,
@@ -72,7 +98,7 @@ class SpatialTree(NamedTuple):
                 (max_nodes,), dtype=root_center.dtype
             ).at[0].set(root_half_width),
             num_nodes=jnp.array(1, dtype=jnp.int32),
-            failed=jnp.array(False),
+            status=jnp.array(TreeStatus.SUCCESS, dtype=jnp.int32),
         )
 
     def child_index(
@@ -241,77 +267,34 @@ class SpatialTree(NamedTuple):
         return tree
 
 
-    def build_tree(
-        self,
-        positions: jax.Array,
-        root_center: jax.Array,
-        root_half_width: jax.Array,
-        *,
-        max_nodes: int,
-        max_depth: int = 16,
-    ) -> Self:
-        """Construct a spatial tree from particle positions."""
+def build_tree(
+    positions: jax.Array,
+    root_center: jax.Array,
+    root_half_width: jax.Array,
+    *,
+    max_nodes: int,
+    max_depth: int = 16,
+) -> SpatialTree:
+    """Construct a spatial tree from particle positions."""
 
-        tree = self.empty(
-            root_center,
-            root_half_width,
-            max_nodes=max_nodes,
-        )
-
-        # TODO: Validate that every particle is inside
-        # the root box and that the configuration is valid.
-
-        def body(i: int, current: SpatialTree) -> SpatialTree:
-            return current.insert_particle(
-                positions,
-                i,
-                max_depth=max_depth,
-            )
-
-        return jax.lax.fori_loop(
-            0, positions.shape[0], body, tree
-        )
-
-def main():
-    print("Hi there! This is a test of the spatial tree implementation.")
-    my_tree = SpatialTree.empty(root_center=jnp.array([0.0, 0.0]), root_half_width=3.0, max_nodes=128)
-    print(my_tree)
-    
-    my_rng = jax.random.PRNGKey(0)
-    random_positions = jax.random.normal(my_rng, shape=(10, 2))
-    print("Random positions:")
-    print(random_positions)
-    
-    my_tree = my_tree.build_tree(
-        random_positions,
-        root_center=jnp.array([0.0, 0.0]),
-        root_half_width=3.0,
-        max_nodes=128,
-        max_depth=16,
+    # A module-level function instead of a method: the method never used
+    # ``self``, and a tree cannot exist before ``build_tree`` creates it.
+    tree = SpatialTree.empty(
+        root_center,
+        root_half_width,
+        max_nodes=max_nodes,
     )
-    
-    print("Number of nodes:", my_tree.num_nodes)
-    print("Failed:", my_tree.failed)
 
-    occupied = my_tree.particle_index[my_tree.particle_index >= 0]
-    print("Inserted particles:", jnp.sort(occupied))
-    
-    plt.scatter(random_positions[:, 0], random_positions[:, 1])
-    # Visualise the tree structure by plotting the centers of the nodes
-    for i in range(my_tree.num_nodes):
-        center = my_tree.center[i]
-        half_width = my_tree.half_width[i]
-        rect = plt.Rectangle(
-            (center[0] - half_width, center[1] - half_width),
-            2 * half_width,
-            2 * half_width,
-            fill=False,
-            edgecolor='red',
-            linewidth=1
+    # TODO: Validate that every particle is inside
+    # the root box and that the configuration is valid.
+
+    def body(i: int, current: SpatialTree) -> SpatialTree:
+        return current.insert_particle(
+            positions,
+            i,
+            max_depth=max_depth,
         )
-        plt.gca().add_patch(rect)
-    plt.show()
 
-
-if __name__ == "__main__":
-    main()
+    return jax.lax.fori_loop(
+        0, positions.shape[0], body, tree
+    )
