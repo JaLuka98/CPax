@@ -1,14 +1,11 @@
 """Flat-array quadtree for Barnes-Hut force calculations."""
 
 from enum import IntEnum
-from typing import NamedTuple
+from typing import NamedTuple, Self
 
 import jax
 import jax.numpy as jnp
-
 from jaxtyping import Array, Float
-
-from typing import Self
 
 
 class TreeStatus(IntEnum):
@@ -44,8 +41,8 @@ class SpatialTree(NamedTuple):
     particle_index: jax.Array
 
     # Geometrical properties of each node.
-    center: jax.Array       # (max_nodes, D)
-    half_width: jax.Array   # (max_nodes,)
+    center: jax.Array  # (max_nodes, D)
+    half_width: jax.Array  # (max_nodes,)
 
     # Number of allocated nodes, including the root.
     num_nodes: jax.Array
@@ -72,9 +69,7 @@ class SpatialTree(NamedTuple):
         """Allocate a spatial tree containing only the root node."""
 
         root_center = jnp.asarray(root_center)
-        root_half_width = jnp.asarray(
-            root_half_width, dtype=root_center.dtype
-        )
+        root_half_width = jnp.asarray(root_half_width, dtype=root_center.dtype)
 
         dim = root_center.shape[0]
         if dim not in (2, 3):
@@ -85,18 +80,10 @@ class SpatialTree(NamedTuple):
         n_children = 2**dim
 
         return cls(
-            children=jnp.full(
-                (max_nodes, n_children), -1, dtype=jnp.int32
-            ),
-            particle_index=jnp.full(
-                (max_nodes,), -1, dtype=jnp.int32
-            ),
-            center=jnp.zeros(
-                (max_nodes, dim), dtype=root_center.dtype
-            ).at[0].set(root_center),
-            half_width=jnp.zeros(
-                (max_nodes,), dtype=root_center.dtype
-            ).at[0].set(root_half_width),
+            children=jnp.full((max_nodes, n_children), -1, dtype=jnp.int32),
+            particle_index=jnp.full((max_nodes,), -1, dtype=jnp.int32),
+            center=jnp.zeros((max_nodes, dim), dtype=root_center.dtype).at[0].set(root_center),
+            half_width=jnp.zeros((max_nodes,), dtype=root_center.dtype).at[0].set(root_half_width),
             num_nodes=jnp.array(1, dtype=jnp.int32),
             status=jnp.array(TreeStatus.SUCCESS, dtype=jnp.int32),
         )
@@ -115,7 +102,6 @@ class SpatialTree(NamedTuple):
         weights = 1 << jnp.arange(position.shape[0])
 
         return jnp.sum(bits * weights)
-
 
     def child_geometry(
         center: jax.Array,
@@ -141,7 +127,7 @@ class SpatialTree(NamedTuple):
         max_depth: int,
     ) -> Self:
         """Insert one particle, subdividing occupied leaves."""
-        
+
         # Still todo in this function:
         # Check whether we reached max depth, in that case, fail
         # Do something about potential collisions at the same point
@@ -186,16 +172,14 @@ class SpatialTree(NamedTuple):
                 def insert_here(state):
                     tree, node_index, depth, particle_to_insert, done = state
 
-                    new_particle_index = tree.particle_index.at[node_index].set(
-                        particle_to_insert
-                    )
+                    new_particle_index = tree.particle_index.at[node_index].set(particle_to_insert)
                     tree = tree._replace(particle_index=new_particle_index)
 
                     return tree, node_index, depth, particle_to_insert, jnp.array(True)
 
                 def subdivide(state):
                     tree, node_index, depth, particle_to_insert, done = state
-                    
+
                     first_child = tree.num_nodes
                     new_child_indices = first_child + jnp.arange(4)
                     existing_particle_index = tree.particle_index[node_index]
@@ -207,13 +191,11 @@ class SpatialTree(NamedTuple):
 
                     # The parent no longer contains A.
                     new_particle_indices = tree.particle_index.at[node_index].set(-1)
-                    
+
                     # A moves into its appropriate child.
                     child_existing = new_child_indices[quadrant_existing]
-                    new_particle_indices = new_particle_indices.at[child_existing].set(
-                        existing_particle_index
-                    )
-                    
+                    new_particle_indices = new_particle_indices.at[child_existing].set(existing_particle_index)
+
                     tree = tree._replace(
                         children=new_children,
                         particle_index=new_particle_indices,
@@ -222,24 +204,26 @@ class SpatialTree(NamedTuple):
                     # We have inserted both the existing particle and the new particle at their correct places
                     # With places here we mean indices
                     # Waht is left to do: Update node centres and the half widths.
-                    
+
                     # This array is needed to translate the centers and half widths appropriately (four directions)
-                    offsets = jnp.array([
-                        [-1, 1],
-                        [ 1, 1],
-                        [-1,  -1],
-                        [ 1,  -1],
-                    ])
-                    
+                    offsets = jnp.array(
+                        [
+                            [-1, 1],
+                            [1, 1],
+                            [-1, -1],
+                            [1, -1],
+                        ]
+                    )
+
                     parent_center = tree.center[node_index]
                     parent_half_width = tree.half_width[node_index]
                     child_half_width = parent_half_width / 2
-                    
+
                     updated_centers = tree.center.at[new_child_indices].set(parent_center + child_half_width * offsets)
                     updated_half_widths = tree.half_width.at[new_child_indices].set(child_half_width)
-                    
-                    tree = tree._replace(center = updated_centers, half_width = updated_half_widths)
-                    
+
+                    tree = tree._replace(center=updated_centers, half_width=updated_half_widths)
+
                     child_new = new_child_indices[quadrant_new]
 
                     return tree, child_new, depth + 1, particle_to_insert, done
@@ -295,6 +279,4 @@ def build_tree(
             max_depth=max_depth,
         )
 
-    return jax.lax.fori_loop(
-        0, positions.shape[0], body, tree
-    )
+    return jax.lax.fori_loop(0, positions.shape[0], body, tree)
