@@ -130,7 +130,7 @@ def assert_in_bounds(tree):
     return set(stored)
 
 
-# Child ordering and geometry (decision 8)
+# Child ordering and geometry (#99, decision 8)
 
 
 @pytest.mark.parametrize(
@@ -232,9 +232,15 @@ def test_invariants_hold_for_a_non_dyadic_root():
     root_half_width = 2.5
     positions = (root_center + rng.uniform(-root_half_width, root_half_width, size=(200, 2))).astype(np.float32)
     tree = build(positions, root_center=root_center, root_half_width=root_half_width, max_nodes=2048)
-    # Child centres are rounded, so a point next to a splitting line may lie
-    # outside its leaf by an ulp of the coordinates.
-    assert_valid_tree(tree, positions, atol=4 * np.finfo(np.float32).eps * 3.2)
+
+    # Each child centre is its parent's centre plus an offset, rounded once.
+    # Along the path to a leaf, these roundings of at most half an ulp add up,
+    # so a point next to a splitting line may lie outside its leaf by up to
+    # depth / 2 ulp of the coordinates; allow twice that.
+    num_nodes = int(tree.num_nodes)
+    depth = np.log2(root_half_width / float(tree.half_width[:num_nodes].min()))
+    max_abs_coordinate = np.abs(root_center).max() + root_half_width
+    assert_valid_tree(tree, positions, atol=depth * np.finfo(np.float32).eps * max_abs_coordinate)
 
 
 def test_tree_geometry_does_not_depend_on_insertion_order():
@@ -257,34 +263,30 @@ def test_tree_geometry_does_not_depend_on_insertion_order():
         assert permuted.half_width[permuted_leaves[new]] == tree.half_width[leaves[old]]
 
 
-# Failures during construction (decision 11)
+# Failures during construction (#99, decision 11)
 
 
-@pytest.mark.parametrize(
-    ("max_depth", "status"),
-    [(CLOSE_PAIR_DEPTH, TreeStatus.SUCCESS), (CLOSE_PAIR_DEPTH - 1, TreeStatus.MAX_DEPTH_EXCEEDED)],
-)
-def test_max_depth_is_the_depth_of_the_deepest_allowed_node(max_depth, status):
-    tree = build(CLOSE_PAIR, max_depth=max_depth)
-    assert int(tree.status) == status
-    if status == TreeStatus.SUCCESS:
-        assert_valid_tree(tree, CLOSE_PAIR)
-    else:
-        # The second particle could not be placed, and the status says so.
-        assert assert_in_bounds(tree) == {0}
+def test_leaves_at_max_depth_are_allowed():
+    # max_depth is the depth of the deepest node that may be created.
+    assert_valid_tree(build(CLOSE_PAIR, max_depth=CLOSE_PAIR_DEPTH), CLOSE_PAIR)
 
 
-@pytest.mark.parametrize(
-    ("max_nodes", "status"),
-    [(CLOSE_PAIR_NODES, TreeStatus.SUCCESS), (CLOSE_PAIR_NODES - 1, TreeStatus.NODE_CAPACITY_EXCEEDED)],
-)
-def test_max_nodes_is_the_node_capacity(max_nodes, status):
-    tree = build(CLOSE_PAIR, max_nodes=max_nodes)
-    assert int(tree.status) == status
-    if status == TreeStatus.SUCCESS:
-        assert_valid_tree(tree, CLOSE_PAIR)
-    else:
-        assert assert_in_bounds(tree) == {0}
+def test_one_level_too_few_reports_the_depth_failure():
+    tree = build(CLOSE_PAIR, max_depth=CLOSE_PAIR_DEPTH - 1)
+    assert int(tree.status) == TreeStatus.MAX_DEPTH_EXCEEDED
+    # The second particle could not be placed, and the status says so.
+    assert assert_in_bounds(tree) == {0}
+
+
+def test_exactly_enough_nodes_are_allowed():
+    # max_nodes counts every node, including the root.
+    assert_valid_tree(build(CLOSE_PAIR, max_nodes=CLOSE_PAIR_NODES), CLOSE_PAIR)
+
+
+def test_one_node_too_few_reports_the_capacity_failure():
+    tree = build(CLOSE_PAIR, max_nodes=CLOSE_PAIR_NODES - 1)
+    assert int(tree.status) == TreeStatus.NODE_CAPACITY_EXCEEDED
+    assert assert_in_bounds(tree) == {0}
 
 
 def test_coincident_particles_report_the_depth_failure():
@@ -321,7 +323,7 @@ def test_construction_stops_at_the_first_failure():
     assert assert_in_bounds(tree) == {0}
 
 
-# Input validation (decision 10)
+# Input validation (#99, decision 10)
 
 
 @pytest.mark.parametrize("shape", [(3,), (3, 1), (3, 3), (3, 2, 1)])
@@ -340,7 +342,14 @@ def test_root_center_must_be_two_dimensional(shape):
     with pytest.raises(ValueError, match="root_center"):
         build_tree(jnp.zeros((3, 2)), jnp.zeros(shape), 1.0, max_nodes=16)
     with pytest.raises(ValueError, match="root_center"):
-        SpatialTree.empty(jnp.zeros(shape), 1.0, 16)
+        SpatialTree.empty(jnp.zeros(shape), 1.0, max_nodes=16)
+
+
+def test_root_center_of_an_empty_tree_must_be_floating_point():
+    # build_tree casts the root centre to the dtype of the positions, so only
+    # a direct call of SpatialTree.empty can pass an integer centre.
+    with pytest.raises(TypeError, match="root_center"):
+        SpatialTree.empty(jnp.zeros(2, dtype=jnp.int32), 1.0, max_nodes=16)
 
 
 def test_root_half_width_must_be_scalar():
