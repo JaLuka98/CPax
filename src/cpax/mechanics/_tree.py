@@ -163,6 +163,11 @@ class SpatialTree(NamedTuple):
         # cell, so they fail with MAX_DEPTH_EXCEEDED (or with
         # NODE_CAPACITY_EXCEEDED if the nodes run out first).
 
+        # All node and particle indices are int32, like the index arrays of
+        # the tree. With x64 enabled, the fori_loop counter and jnp.arange
+        # default to int64, which lax.cond rejects as a branch output.
+        particle_index = jnp.asarray(particle_index, dtype=jnp.int32)
+
         initial_state = (
             self,
             jnp.array(0, dtype=jnp.int32),
@@ -211,7 +216,7 @@ class SpatialTree(NamedTuple):
                     # The four children are appended in slot order: the child in
                     # slot s is node first_child + s.
                     first_child = tree.num_nodes
-                    new_child_indices = first_child + jnp.arange(4)
+                    new_child_indices = first_child + jnp.arange(4, dtype=jnp.int32)
                     existing_particle_index = tree.particle_index[node_index]
                     existing_position = positions[existing_particle_index]
                     parent_center = tree.center[node_index]
