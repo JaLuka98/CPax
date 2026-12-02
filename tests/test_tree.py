@@ -34,15 +34,20 @@ COINCIDENT_PAIR = [[0.3, -0.2], [0.3, -0.2]]
 
 def build(
     positions,
+    masses=None,
     *,
     root_center=ROOT_CENTER,
     root_half_width=ROOT_HALF_WIDTH,
     max_nodes=256,
     max_depth=16,
 ):
-    """Build a float32 tree with generous default limits."""
+    """Build a float32 tree with unit masses (unless given) and generous default limits."""
+    positions = np.asarray(positions, dtype=np.float32).reshape(-1, 2)
+    if masses is None:
+        masses = np.ones(len(positions))
     return build_tree(
-        jnp.asarray(np.asarray(positions, dtype=np.float32).reshape(-1, 2)),
+        jnp.asarray(positions),
+        jnp.asarray(masses, dtype=jnp.float32),
         jnp.asarray(root_center, dtype=jnp.float32),
         jnp.asarray(root_half_width, dtype=jnp.float32),
         max_nodes=max_nodes,
@@ -73,6 +78,8 @@ def assert_valid_tree(tree, positions, *, atol=0.0):
     # Nodes beyond num_nodes are never written.
     np.testing.assert_array_equal(children[num_nodes:], -1)
     np.testing.assert_array_equal(particle_index[num_nodes:], -1)
+    np.testing.assert_array_equal(tree.mass[num_nodes:], 0)
+    np.testing.assert_array_equal(tree.center_of_mass[num_nodes:], 0)
 
     visits = np.zeros(num_nodes, dtype=int)
     leaf_of_particle = {}
@@ -128,9 +135,49 @@ def assert_in_bounds(tree):
     assert np.all((children == -1) | ((children > 0) & (children < num_nodes)))
     np.testing.assert_array_equal(children[num_nodes:], -1)
     np.testing.assert_array_equal(particle_index[num_nodes:], -1)
+    np.testing.assert_array_equal(tree.mass[num_nodes:], 0)
+    np.testing.assert_array_equal(tree.center_of_mass[num_nodes:], 0)
     stored = particle_index[particle_index != -1].tolist()
     assert len(stored) == len(set(stored)), "a particle is stored twice"
     return set(stored)
+
+
+def assert_moments(tree, positions, masses, *, rtol=1e-5):
+    """Check the mass and centre of mass of every node in use.
+
+    An occupied leaf holds exactly its particle's mass and position, and an
+    empty leaf has no mass and its geometric centre as its centre of mass.
+    Every internal node sums over its children, up to round-off: ``rtol`` is
+    relative to the masses and to the extent of the positions.
+    """
+    children = np.asarray(tree.children)
+    particle_index = np.asarray(tree.particle_index)
+    mass = np.asarray(tree.mass)
+    center_of_mass = np.asarray(tree.center_of_mass)
+    num_nodes = int(tree.num_nodes)
+    masses = np.asarray(masses, dtype=mass.dtype)
+    positions = np.asarray(positions, dtype=center_of_mass.dtype).reshape(-1, 2)
+    scale = max(np.abs(positions).max(initial=0.0), 1.0)
+
+    for node in range(num_nodes):
+        particle = int(particle_index[node])
+        if np.all(children[node] == -1) and particle != -1:
+            assert mass[node] == masses[particle]
+            np.testing.assert_array_equal(center_of_mass[node], positions[particle])
+        elif np.all(children[node] == -1):
+            assert mass[node] == 0
+            np.testing.assert_array_equal(center_of_mass[node], tree.center[node])
+        else:
+            # float64 references, so that only the tree's own round-off counts.
+            child_mass = mass[children[node]].astype(np.float64)
+            child_center_of_mass = center_of_mass[children[node]].astype(np.float64)
+            np.testing.assert_allclose(mass[node], child_mass.sum(), rtol=rtol)
+            np.testing.assert_allclose(
+                center_of_mass[node],
+                child_mass @ child_center_of_mass / child_mass.sum(),
+                rtol=0.0,
+                atol=rtol * scale,
+            )
 
 
 # Child ordering and geometry (#99, decision 8)
@@ -262,21 +309,100 @@ def test_invariants_hold_for_a_non_dyadic_root():
 def test_tree_geometry_does_not_depend_on_insertion_order():
     rng = np.random.default_rng(4)
     positions = rng.uniform(-1.0, 1.0, size=(100, 2)).astype(np.float32)
+    masses = rng.uniform(0.1, 10.0, size=len(positions)).astype(np.float32)
     permutation = rng.permutation(len(positions))
-    tree = build(positions, max_nodes=1024)
-    permuted = build(positions[permutation], max_nodes=1024)
+    tree = build(positions, masses, max_nodes=1024)
+    permuted = build(positions[permutation], masses[permutation], max_nodes=1024)
     leaves = assert_valid_tree(tree, positions)
     permuted_leaves = assert_valid_tree(permuted, positions[permutation])
 
     def cells(tree):
-        """Return the sorted (x, y, half-width) of all allocated nodes."""
+        """Return the sorted geometry and moments (x, y, half-width, mass, x_cm, y_cm) of all allocated nodes."""
         n = int(tree.num_nodes)
-        return sorted(map(tuple, np.column_stack([tree.center[:n], tree.half_width[:n]]).tolist()))
+        columns = [tree.center[:n], tree.half_width[:n], tree.mass[:n], tree.center_of_mass[:n]]
+        return sorted(map(tuple, np.column_stack(columns).tolist()))
 
+    # Each node sums over its children in slot order, so even the moments
+    # do not depend on the insertion order, bit for bit.
     assert cells(tree) == cells(permuted)
     for new, old in enumerate(permutation):
         np.testing.assert_array_equal(permuted.center[permuted_leaves[new]], tree.center[leaves[old]])
         assert permuted.half_width[permuted_leaves[new]] == tree.half_width[leaves[old]]
+
+
+# Moments (#99, stage 2)
+
+# In float32, (0.1 * x) / 0.1 != x for both coordinates of this particle, so
+# a centre of mass computed as m * x / m would not be its position exactly.
+ROUNDING_MASS = 0.1
+ROUNDING_POSITION = (0.1, 0.2)
+
+
+def test_root_carries_the_total_mass_and_center_of_mass():
+    rng = np.random.default_rng(7)
+    positions = rng.uniform(-1.0, 1.0, size=(200, 2)).astype(np.float32)
+    masses = rng.uniform(0.1, 10.0, size=200).astype(np.float32)
+    tree = build(positions, masses, max_nodes=2048, max_depth=20)
+    np.testing.assert_allclose(tree.mass[0], masses.astype(np.float64).sum(), rtol=1e-5)
+    np.testing.assert_allclose(
+        tree.center_of_mass[0], np.average(positions.astype(np.float64), axis=0, weights=masses), atol=1e-5
+    )
+
+
+@pytest.mark.parametrize("distribution", ["uniform", "gaussian"])
+@pytest.mark.parametrize("seed", range(3))
+def test_internal_moments_are_sums_over_children(distribution, seed):
+    rng = np.random.default_rng(seed)
+    if distribution == "uniform":
+        positions = rng.uniform(-1.0, 1.0, size=(200, 2))
+    else:
+        positions = np.clip(rng.normal(0.0, 0.1, size=(200, 2)), -1.0, 1.0)
+    positions = positions.astype(np.float32)
+    masses = rng.uniform(0.1, 10.0, size=200).astype(np.float32)
+    tree = build(positions, masses, max_nodes=2048, max_depth=20)
+    assert_valid_tree(tree, positions)
+    assert_moments(tree, positions, masses)
+
+
+def test_leaf_center_of_mass_is_exactly_the_particle_position():
+    tree = build([ROUNDING_POSITION], [ROUNDING_MASS])
+    assert float(tree.mass[0]) == np.float32(ROUNDING_MASS)
+    np.testing.assert_array_equal(tree.center_of_mass[0], np.asarray(ROUNDING_POSITION, dtype=np.float32))
+
+    positions = [ROUNDING_POSITION, (-0.5, -0.5)]
+    masses = [ROUNDING_MASS, 3.0]
+    tree = build(positions, masses)
+    assert_moments(tree, positions, masses)
+
+
+def test_empty_leaves_have_no_mass():
+    # The close pair leaves three empty siblings at every level. An index of
+    # -1 that wrapped around would give them the last particle's mass.
+    masses = [1.0, 2.0]
+    tree = build(CLOSE_PAIR, masses)
+    leaves = assert_valid_tree(tree, CLOSE_PAIR)
+    assert_moments(tree, CLOSE_PAIR, masses)
+    num_nodes = int(tree.num_nodes)
+    is_leaf = np.all(np.asarray(tree.children[:num_nodes]) == -1, axis=1)
+    empty = is_leaf & (np.asarray(tree.particle_index[:num_nodes]) == -1)
+    # All nodes except the root, the three cells of the chain and the two occupied leaves.
+    assert empty.sum() == num_nodes - CLOSE_PAIR_DEPTH - len(leaves)
+    np.testing.assert_array_equal(tree.mass[:num_nodes][empty], 0)
+    np.testing.assert_array_equal(tree.center_of_mass[:num_nodes][empty], tree.center[:num_nodes][empty])
+    np.testing.assert_allclose(tree.mass[0], 3.0)
+
+
+def test_empty_input_has_a_massless_root():
+    tree = build(np.zeros((0, 2)))
+    np.testing.assert_array_equal(tree.mass, 0)
+    np.testing.assert_array_equal(tree.center_of_mass[0], ROOT_CENTER)
+
+
+def test_moments_of_a_failed_tree_cover_the_inserted_particles():
+    tree = build(COINCIDENT_PAIR, [2.0, 3.0], max_depth=5)
+    assert int(tree.status) == TreeStatus.MAX_DEPTH_EXCEEDED
+    assert float(tree.mass[0]) == 2.0
+    np.testing.assert_array_equal(tree.center_of_mass[0], np.asarray(COINCIDENT_PAIR[0], dtype=np.float32))
 
 
 # Failures during construction (#99, decision 11)
@@ -345,18 +471,29 @@ def test_construction_stops_at_the_first_failure():
 @pytest.mark.parametrize("shape", [(3,), (3, 1), (3, 3), (3, 2, 1)])
 def test_positions_must_have_shape_n_by_2(shape):
     with pytest.raises(ValueError, match="positions"):
-        build_tree(jnp.zeros(shape), jnp.zeros(2), 1.0, max_nodes=16)
+        build_tree(jnp.zeros(shape), jnp.ones(3), jnp.zeros(2), 1.0, max_nodes=16)
 
 
 def test_positions_must_be_floating_point():
     with pytest.raises(TypeError, match="positions"):
-        build_tree(jnp.zeros((3, 2), dtype=jnp.int32), jnp.zeros(2), 1.0, max_nodes=16)
+        build_tree(jnp.zeros((3, 2), dtype=jnp.int32), jnp.ones(3), jnp.zeros(2), 1.0, max_nodes=16)
+
+
+@pytest.mark.parametrize("shape", [(), (2,), (4,), (3, 1)])
+def test_masses_must_have_one_entry_per_particle(shape):
+    with pytest.raises(ValueError, match="masses"):
+        build_tree(jnp.zeros((3, 2)), jnp.ones(shape), jnp.zeros(2), 1.0, max_nodes=16)
+
+
+def test_masses_must_be_floating_point():
+    with pytest.raises(TypeError, match="masses"):
+        build_tree(jnp.zeros((3, 2)), jnp.ones(3, dtype=jnp.int32), jnp.zeros(2), 1.0, max_nodes=16)
 
 
 @pytest.mark.parametrize("shape", [(1,), (3,), (2, 1)])
 def test_root_center_must_be_two_dimensional(shape):
     with pytest.raises(ValueError, match="root_center"):
-        build_tree(jnp.zeros((3, 2)), jnp.zeros(shape), 1.0, max_nodes=16)
+        build_tree(jnp.zeros((3, 2)), jnp.ones(3), jnp.zeros(shape), 1.0, max_nodes=16)
     with pytest.raises(ValueError, match="root_center"):
         _empty_tree(jnp.zeros(shape), 1.0, max_nodes=16)
 
@@ -370,7 +507,7 @@ def test_root_center_of_an_empty_tree_must_be_floating_point():
 
 def test_root_half_width_must_be_scalar():
     with pytest.raises(ValueError, match="root_half_width"):
-        build_tree(jnp.zeros((3, 2)), jnp.zeros(2), jnp.ones(2), max_nodes=16)
+        build_tree(jnp.zeros((3, 2)), jnp.ones(3), jnp.zeros(2), jnp.ones(2), max_nodes=16)
 
 
 @pytest.mark.parametrize("name", ["max_nodes", "max_depth"])
@@ -378,7 +515,7 @@ def test_root_half_width_must_be_scalar():
 def test_limits_must_be_positive_integers(name, value):
     limits = {"max_nodes": 16, "max_depth": 4, name: value}
     with pytest.raises(ValueError, match=name):
-        build_tree(jnp.zeros((3, 2)), jnp.zeros(2), 1.0, **limits)
+        build_tree(jnp.zeros((3, 2)), jnp.ones(3), jnp.zeros(2), 1.0, **limits)
 
 
 @pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
@@ -388,6 +525,7 @@ def test_non_finite_positions_give_their_own_status(value):
     # Construction does not start: no particle is inserted.
     assert int(tree.num_nodes) == 1
     assert assert_in_bounds(tree) == set()
+    np.testing.assert_array_equal(tree.mass, 0)
 
 
 @pytest.mark.parametrize(
@@ -438,30 +576,35 @@ def test_build_tree_under_jit_matches_eager_and_reports_status():
     build_jit = jax.jit(build_tree, static_argnames=("max_nodes", "max_depth"))
     rng = np.random.default_rng(5)
     positions = jnp.asarray(rng.uniform(-1.0, 1.0, size=(50, 2)), dtype=jnp.float32)
+    masses = jnp.asarray(rng.uniform(0.1, 10.0, size=50), dtype=jnp.float32)
     root_center = jnp.zeros(2)
-    eager = build_tree(positions, root_center, 1.0, max_nodes=512, max_depth=16)
-    jitted = build_jit(positions, root_center, 1.0, max_nodes=512, max_depth=16)
+    eager = build_tree(positions, masses, root_center, 1.0, max_nodes=512, max_depth=16)
+    jitted = build_jit(positions, masses, root_center, 1.0, max_nodes=512, max_depth=16)
     jax.tree.map(np.testing.assert_array_equal, jitted, eager)
 
     # Data-dependent failures are status codes, not exceptions, under jit.
-    non_finite = build_jit(positions.at[3, 1].set(jnp.nan), root_center, 1.0, max_nodes=512, max_depth=16)
+    non_finite = build_jit(positions.at[3, 1].set(jnp.nan), masses, root_center, 1.0, max_nodes=512, max_depth=16)
     assert int(non_finite.status) == TreeStatus.NON_FINITE_POSITIONS
-    too_deep = build_jit(jnp.asarray(CLOSE_PAIR), root_center, 1.0, max_nodes=512, max_depth=CLOSE_PAIR_DEPTH - 1)
+    too_deep = build_jit(
+        jnp.asarray(CLOSE_PAIR), masses[:2], root_center, 1.0, max_nodes=512, max_depth=CLOSE_PAIR_DEPTH - 1
+    )
     assert int(too_deep.status) == TreeStatus.MAX_DEPTH_EXCEEDED
 
 
 def test_build_tree_under_vmap_matches_individual_builds():
     configurations = np.asarray([QUADRANT_POSITIONS[:2], CLOSE_PAIR, COINCIDENT_PAIR], dtype=np.float32)
 
-    def build_one(positions):
-        return build_tree(positions, jnp.zeros(2), 1.0, max_nodes=64, max_depth=6)
+    masses = np.asarray([[1.0, 2.0], [0.5, 4.0], [3.0, 0.25]], dtype=np.float32)
 
-    trees = jax.vmap(build_one)(jnp.asarray(configurations))
+    def build_one(positions, masses):
+        return build_tree(positions, masses, jnp.zeros(2), 1.0, max_nodes=64, max_depth=6)
+
+    trees = jax.vmap(build_one)(jnp.asarray(configurations), jnp.asarray(masses))
     np.testing.assert_array_equal(
         trees.status, [TreeStatus.SUCCESS, TreeStatus.SUCCESS, TreeStatus.MAX_DEPTH_EXCEEDED]
     )
     for k, positions in enumerate(configurations):
-        single = build_one(jnp.asarray(positions))
+        single = build_one(jnp.asarray(positions), jnp.asarray(masses[k]))
         jax.tree.map(lambda batched, one, k=k: np.testing.assert_array_equal(batched[k], one), trees, single)
 
 
@@ -469,17 +612,25 @@ def test_tree_geometry_has_the_dtype_of_the_positions():
     rng = np.random.default_rng(6)
     with jax.enable_x64(True):
         positions = jnp.asarray(rng.uniform(-1.0, 1.0, size=(50, 2)), dtype=jnp.float64)
-        tree = build_tree(positions, jnp.zeros(2, dtype=jnp.float64), 1.0, max_nodes=512)
+        masses = jnp.asarray(rng.uniform(0.1, 10.0, size=50), dtype=jnp.float64)
+        tree = build_tree(positions, masses, jnp.zeros(2, dtype=jnp.float64), 1.0, max_nodes=512)
         assert tree.center.dtype == jnp.float64
         assert tree.half_width.dtype == jnp.float64
+        assert tree.mass.dtype == jnp.float64
+        assert tree.center_of_mass.dtype == jnp.float64
         assert tree.children.dtype == jnp.int32
         assert tree.particle_index.dtype == jnp.int32
         assert tree.status.dtype == jnp.int32
         assert_valid_tree(tree, positions)
+        assert_moments(tree, positions, masses, rtol=1e-13)
 
-        coincident = build_tree(jnp.asarray(COINCIDENT_PAIR, dtype=jnp.float64), jnp.zeros(2), 1.0, max_nodes=512)
+        coincident = build_tree(
+            jnp.asarray(COINCIDENT_PAIR, dtype=jnp.float64), masses[:2], jnp.zeros(2), 1.0, max_nodes=512
+        )
         assert int(coincident.status) == TreeStatus.MAX_DEPTH_EXCEEDED
 
-        # A float64 root does not promote a float32 tree.
-        single = build_tree(positions.astype(jnp.float32), jnp.zeros(2, dtype=jnp.float64), 1.0, max_nodes=512)
+        # A float64 root or float64 masses do not promote a float32 tree.
+        single = build_tree(positions.astype(jnp.float32), masses, jnp.zeros(2, dtype=jnp.float64), 1.0, max_nodes=512)
         assert single.center.dtype == jnp.float32
+        assert single.mass.dtype == jnp.float32
+        assert single.center_of_mass.dtype == jnp.float32

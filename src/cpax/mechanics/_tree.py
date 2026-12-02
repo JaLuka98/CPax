@@ -63,6 +63,13 @@ class SpatialTree(eqx.Module):
     center: Float[Array, "node 2"]
     half_width: Float[Array, " node"]
 
+    # Monopole moments for the force calculation: the total mass of the
+    # particles in each node and their centre of mass. A node without mass
+    # (an empty leaf or an unused node) has its geometric centre as its
+    # centre of mass.
+    mass: Float[Array, " node"]
+    center_of_mass: Float[Array, "node 2"]
+
     # Number of allocated nodes, including the root.
     num_nodes: Integer[Array, ""]
 
@@ -105,11 +112,15 @@ def _empty_tree(
         raise ValueError("root_half_width must be a scalar.")
     max_nodes = positive_integer("max_nodes", max_nodes)
 
+    center = jnp.zeros((max_nodes, 2), dtype=root_center.dtype).at[0].set(root_center)
     return SpatialTree(
         children=jnp.full((max_nodes, 4), -1, dtype=jnp.int32),
         particle_index=jnp.full((max_nodes,), -1, dtype=jnp.int32),
-        center=jnp.zeros((max_nodes, 2), dtype=root_center.dtype).at[0].set(root_center),
+        center=center,
         half_width=jnp.zeros((max_nodes,), dtype=root_center.dtype).at[0].set(root_half_width),
+        # No node has mass yet.
+        mass=jnp.zeros((max_nodes,), dtype=root_center.dtype),
+        center_of_mass=center,
         num_nodes=jnp.array(1, dtype=jnp.int32),
         status=jnp.array(int(TreeStatus.SUCCESS), dtype=jnp.int32),
     )
@@ -302,19 +313,69 @@ class InsertionState(NamedTuple):
     done: Bool[Array, ""]
 
 
+def _compute_moments(
+    tree: SpatialTree,
+    positions: Float[Array, "particle 2"],
+    masses: Float[Array, " particle"],
+) -> SpatialTree:
+    """Return ``tree`` with the mass and centre of mass of every node.
+
+    An occupied leaf takes its particle's mass and position, so its centre of
+    mass is exact rather than ``m * x / m``. Every internal node sums over its
+    children. Children have higher indices than their parent, so a sweep from
+    the last node in use back to the root reaches every node after its
+    children.
+    """
+    occupied = tree.particle_index != -1
+    # An index of -1 would wrap around to the last particle, so unoccupied
+    # nodes read particle 0 instead, and the where() discards it.
+    particle = jnp.where(occupied, tree.particle_index, 0)
+    mass = jnp.where(occupied, masses[particle], 0)
+    center_of_mass = jnp.where(occupied[:, None], positions[particle], tree.center)
+
+    def body(
+        i: Integer[Array, ""], moments: tuple[Float[Array, " node"], Float[Array, "node 2"]]
+    ) -> tuple[Float[Array, " node"], Float[Array, "node 2"]]:
+        mass, center_of_mass = moments
+        node = tree.num_nodes - 1 - i
+        children = tree.children[node]
+        is_internal = jnp.any(children != -1)
+
+        # For a leaf, the row of -1 would read the last node; the result is
+        # discarded below, and the leaf keeps its values from above.
+        child_mass = mass[children]
+        total_mass = jnp.sum(child_mass)
+        first_moment = jnp.sum(child_mass[:, None] * center_of_mass[children], axis=0)
+        # With positive masses, every internal node has mass. The inner
+        # where() keeps 0 / 0 out of the computation, and its derivatives.
+        has_mass = total_mass > 0
+        node_center_of_mass = jnp.where(has_mass, first_moment / jnp.where(has_mass, total_mass, 1), tree.center[node])
+
+        mass = mass.at[node].set(jnp.where(is_internal, total_mass, mass[node]))
+        center_of_mass = center_of_mass.at[node].set(jnp.where(is_internal, node_center_of_mass, center_of_mass[node]))
+        return mass, center_of_mass
+
+    # Only the nodes in use are swept. num_nodes is traced, so the fori_loop
+    # becomes a while_loop: forward-mode derivatives only, like the insertion.
+    mass, center_of_mass = jax.lax.fori_loop(0, tree.num_nodes, body, (mass, center_of_mass))
+    return dataclasses.replace(tree, mass=mass, center_of_mass=center_of_mass)
+
+
 def build_tree(
     positions: Float[Array, "particle 2"],
+    masses: Float[Array, " particle"],
     root_center: Float[Array, " 2"],
     root_half_width: Float[Array, ""] | float,
     *,
     max_nodes: int,
     max_depth: int = 16,
 ) -> SpatialTree:
-    """Construct a spatial tree from particle positions.
+    """Construct a spatial tree and its moments from particle positions and masses.
 
     The root is the closed square of half-width ``root_half_width`` around
-    ``root_center``: a particle on its boundary is inside. The geometry of the
-    tree has the floating dtype of ``positions``.
+    ``root_center``: a particle on its boundary is inside. The geometry and the
+    moments of the tree have the floating dtype of ``positions``. ``masses``
+    are assumed positive; ``BarnesHutGravity`` validates them.
 
     ``max_nodes`` is the node capacity, including the root. The root has
     depth 0, and ``max_depth`` is the depth of the deepest node that may be
@@ -325,6 +386,9 @@ def build_tree(
     values cannot raise under ``jit``, so they set the status instead, in this
     order of priority: ``NON_FINITE_POSITIONS``, ``INVALID_ROOT``,
     ``PARTICLE_OUTSIDE_ROOT``. Construction then inserts no particle.
+
+    The moments of a failed tree cover only the particles inserted before the
+    failure. A failed tree must not be used for forces.
     """
     # Static checks: shapes, dtypes and the limits are known at trace time.
     positions = jnp.asarray(positions)
@@ -332,6 +396,12 @@ def build_tree(
         raise ValueError("positions must have shape (N, 2): only 2D trees are supported.")
     if positions.dtype.kind != "f":
         raise TypeError("positions must be floating-point.")
+    masses = jnp.asarray(masses)
+    if masses.shape != (positions.shape[0],):
+        raise ValueError("masses must have shape (N,), matching positions.")
+    if masses.dtype.kind != "f":
+        raise TypeError("masses must be floating-point.")
+    masses = masses.astype(positions.dtype)
     max_depth = positive_integer("max_depth", max_depth)
 
     tree = _empty_tree(
@@ -344,15 +414,17 @@ def build_tree(
     # SUCCESS inserts nothing, because the insertion loop stops at failure.
     tree = dataclasses.replace(tree, status=_input_status(positions, tree.center[0], tree.half_width[0]))
 
-    # Without particles, there is nothing to insert. The loop body cannot
-    # even be traced then: it indexes into the empty positions array.
+    # Without particles, there is nothing to insert, and the massless root of
+    # _empty_tree() is already complete. Neither loop can even be traced then:
+    # both index into the empty particle arrays.
     if positions.shape[0] == 0:
         return tree
 
     def body(i: Integer[Array, ""], current: SpatialTree) -> SpatialTree:
         return _insert_particle(current, positions, i, max_depth=max_depth)
 
-    return jax.lax.fori_loop(0, positions.shape[0], body, tree)
+    tree = jax.lax.fori_loop(0, positions.shape[0], body, tree)
+    return _compute_moments(tree, positions, masses)
 
 
 def _input_status(
