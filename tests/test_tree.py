@@ -1,11 +1,14 @@
 """Construction tests for the 2D spatial tree of the Barnes-Hut force calculation."""
 
+import dataclasses
+
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from cpax.mechanics._tree import SpatialTree, TreeStatus, build_tree
+from cpax.mechanics._tree import SpatialTree, TreeStatus, _child_geometry, _child_slot, _empty_tree, build_tree
 
 # Unless a test says otherwise, the root is the square [-1, 1]^2. Its centre and
 # half-width are dyadic, so every child centre and half-width down to depth ~20
@@ -148,17 +151,30 @@ def assert_in_bounds(tree):
         ((-0.5, 0.0), 0),
     ],
 )
-def test_child_index_ordering_and_splitting_lines(position, slot):
-    assert int(SpatialTree.child_index(jnp.asarray(position), jnp.zeros(2))) == slot
+def test_child_slot_ordering_and_splitting_lines(position, slot):
+    assert int(_child_slot(jnp.asarray(position), jnp.zeros(2))) == slot
 
 
 @pytest.mark.parametrize("slot", range(4))
-def test_child_geometry_matches_child_index(slot):
+def test_child_geometry_matches_child_slot(slot):
     center = jnp.asarray([1.0, -2.0])
-    child_center, child_half_width = SpatialTree.child_geometry(center, jnp.asarray(0.5), jnp.asarray(slot))
+    child_center, child_half_width = _child_geometry(center, jnp.asarray(0.5), jnp.asarray(slot))
     np.testing.assert_array_equal(child_center, [1.0, -2.0] + 0.25 * SLOT_DIRECTIONS[slot])
     assert float(child_half_width) == 0.25
-    assert int(SpatialTree.child_index(child_center, center)) == slot
+    assert int(_child_slot(child_center, center)) == slot
+
+
+# Representation (#99, decision 9)
+
+
+def test_tree_is_a_frozen_module_and_not_a_tuple():
+    tree = build(QUADRANT_POSITIONS)
+    assert isinstance(tree, SpatialTree)
+    assert isinstance(tree, eqx.Module)
+    # As a tuple, indexing, unpacking and the field order would be part of the API.
+    assert not isinstance(tree, tuple)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        tree.status = jnp.array(int(TreeStatus.MAX_DEPTH_EXCEEDED), dtype=jnp.int32)
 
 
 # Construction
@@ -342,14 +358,14 @@ def test_root_center_must_be_two_dimensional(shape):
     with pytest.raises(ValueError, match="root_center"):
         build_tree(jnp.zeros((3, 2)), jnp.zeros(shape), 1.0, max_nodes=16)
     with pytest.raises(ValueError, match="root_center"):
-        SpatialTree.empty(jnp.zeros(shape), 1.0, max_nodes=16)
+        _empty_tree(jnp.zeros(shape), 1.0, max_nodes=16)
 
 
 def test_root_center_of_an_empty_tree_must_be_floating_point():
     # build_tree casts the root centre to the dtype of the positions, so only
-    # a direct call of SpatialTree.empty can pass an integer centre.
+    # a direct call of _empty_tree can pass an integer centre.
     with pytest.raises(TypeError, match="root_center"):
-        SpatialTree.empty(jnp.zeros(2, dtype=jnp.int32), 1.0, max_nodes=16)
+        _empty_tree(jnp.zeros(2, dtype=jnp.int32), 1.0, max_nodes=16)
 
 
 def test_root_half_width_must_be_scalar():
