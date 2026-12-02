@@ -391,11 +391,7 @@ def build_tree(
     failure. A failed tree must not be used for forces.
     """
     # Static checks: shapes, dtypes and the limits are known at trace time.
-    positions = jnp.asarray(positions)
-    if positions.ndim != 2 or positions.shape[1] != 2:
-        raise ValueError("positions must have shape (N, 2): only 2D trees are supported.")
-    if positions.dtype.kind != "f":
-        raise TypeError("positions must be floating-point.")
+    positions = _checked_positions(positions)
     masses = jnp.asarray(masses)
     if masses.shape != (positions.shape[0],):
         raise ValueError("masses must have shape (N,), matching positions.")
@@ -425,6 +421,51 @@ def build_tree(
 
     tree = jax.lax.fori_loop(0, positions.shape[0], body, tree)
     return _compute_moments(tree, positions, masses)
+
+
+def bounding_square(positions: Float[Array, "particle 2"]) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
+    """Return the centre and half-width of a root square that contains all ``positions``.
+
+    The centre is the centre of the bounding box, and the half-width is half
+    its largest side plus a padding of a few ulps of the coordinates. The
+    padding covers the rounding of the centre and of the half-width, so the
+    tree accepts every position, including the extreme ones. The smallest
+    normal number is a lower bound, so the half-width stays positive when all
+    positions are equal. Both have the floating dtype of ``positions``.
+
+    Non-finite positions give a non-finite square; :func:`build_tree` reports
+    them as ``NON_FINITE_POSITIONS``. Positions so close to the largest float
+    that the padded half-width overflows give ``INVALID_ROOT``.
+    """
+    positions = _checked_positions(positions)
+    if positions.shape[0] == 0:
+        raise ValueError("positions must contain at least one particle to define a bounding square.")
+
+    lower = jnp.min(positions, axis=0)
+    upper = jnp.max(positions, axis=0)
+    # Halving first: upper + lower and upper - lower could overflow.
+    center = 0.5 * lower + 0.5 * upper
+    half_extent = jnp.max(0.5 * upper - 0.5 * lower)
+
+    # Rounding the centre moves an extreme position by up to half an ulp of the
+    # centre, and the half-extent and the tree's check |x - c| each round by
+    # half an ulp of the coordinates. Four eps of the coordinate scale cover
+    # all three with room to spare.
+    finfo = jnp.finfo(positions.dtype)
+    padding = 4 * finfo.eps * (half_extent + jnp.max(jnp.abs(center)))
+    half_width = jnp.maximum(half_extent + padding, finfo.smallest_normal)
+
+    return center, half_width
+
+
+def _checked_positions(positions: Float[Array, "particle 2"]) -> Float[Array, "particle 2"]:
+    """Return ``positions`` as an array, checking the static shape ``(N, 2)`` and the floating dtype."""
+    positions = jnp.asarray(positions)
+    if positions.ndim != 2 or positions.shape[1] != 2:
+        raise ValueError("positions must have shape (N, 2): only 2D trees are supported.")
+    if positions.dtype.kind != "f":
+        raise TypeError("positions must be floating-point.")
+    return positions
 
 
 def _input_status(

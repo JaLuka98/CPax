@@ -8,7 +8,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from cpax.mechanics._tree import SpatialTree, TreeStatus, _child_geometry, _child_slot, _empty_tree, build_tree
+from cpax.mechanics._tree import (
+    SpatialTree,
+    TreeStatus,
+    _child_geometry,
+    _child_slot,
+    _empty_tree,
+    _input_status,
+    bounding_square,
+    build_tree,
+)
 
 # Unless a test says otherwise, the root is the square [-1, 1]^2. Its centre and
 # half-width are dyadic, so every child centre and half-width down to depth ~20
@@ -403,6 +412,129 @@ def test_moments_of_a_failed_tree_cover_the_inserted_particles():
     assert int(tree.status) == TreeStatus.MAX_DEPTH_EXCEEDED
     assert float(tree.mass[0]) == 2.0
     np.testing.assert_array_equal(tree.center_of_mass[0], np.asarray(COINCIDENT_PAIR[0], dtype=np.float32))
+
+
+# Root square from the positions (#99, decision 2)
+
+# In float32, the centre and half-extent of this pair round so that the upper
+# particle lies 3e-5 outside the unpadded square.
+ROUNDING_PAIR = [[1000.21326, 0.0], [1007.50824, 0.0]]
+
+
+def assert_bounding_square(positions, center, half_width):
+    """Check that the root is accepted by the tree, centred on the bounding box, and tight."""
+    assert center.dtype == positions.dtype
+    assert half_width.dtype == positions.dtype
+    assert center.shape == (2,)
+    assert half_width.shape == ()
+    # The tree's own check, in the same floating-point arithmetic.
+    assert int(_input_status(positions, center, half_width)) == TreeStatus.SUCCESS
+
+    finfo = np.finfo(positions.dtype)
+    lower = np.asarray(positions, dtype=np.float64).min(axis=0)
+    upper = np.asarray(positions, dtype=np.float64).max(axis=0)
+    half_extent = ((upper - lower) / 2).max()
+    scale = np.abs(lower).max() + np.abs(upper).max()
+    np.testing.assert_allclose(center, (lower + upper) / 2, rtol=0.0, atol=finfo.eps * scale)
+    # Padded by a few ulps of the coordinates, and never zero.
+    assert float(half_width) >= half_extent
+    assert float(half_width) <= max(half_extent + 8 * finfo.eps * scale, finfo.smallest_normal)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("offset", [0.0, 1.0, -1e3, 7e4])
+@pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
+def test_bounding_square_contains_all_positions(dtype, offset, scale):
+    rng = np.random.default_rng(8)
+    with jax.enable_x64(dtype == np.float64):
+        square = jax.jit(bounding_square)
+        for _ in range(10):
+            positions = jnp.asarray(offset + scale * rng.standard_normal((50, 2)), dtype=dtype)
+            assert_bounding_square(positions, *square(positions))
+
+
+def test_bounding_square_covers_the_rounding_of_its_centre():
+    positions = jnp.asarray(ROUNDING_PAIR, dtype=jnp.float32)
+    # Without padding, the tree would reject its own root.
+    center = 0.5 * positions.min(axis=0) + 0.5 * positions.max(axis=0)
+    half_extent = jnp.max(0.5 * positions.max(axis=0) - 0.5 * positions.min(axis=0))
+    assert int(_input_status(positions, center, half_extent)) == TreeStatus.PARTICLE_OUTSIDE_ROOT
+    assert_bounding_square(positions, *bounding_square(positions))
+
+
+# (3e38, -3e38): upper + lower overflows in float32, so the centre is computed from halves.
+@pytest.mark.parametrize("position", [(0.0, 0.0), (0.3, -0.2), (7e4, -1e3), (3e38, -3e38)])
+@pytest.mark.parametrize("count", [1, 3])
+def test_bounding_square_of_equal_positions_has_a_positive_half_width(position, count):
+    positions = jnp.asarray([position] * count, dtype=jnp.float32)
+    center, half_width = bounding_square(positions)
+    np.testing.assert_array_equal(center, np.asarray(position, dtype=np.float32))
+    assert_bounding_square(positions, center, half_width)
+
+
+def test_one_particle_in_a_bounding_square_is_stored_in_the_root():
+    positions = jnp.asarray([[0.3, -0.2]], dtype=jnp.float32)
+    tree = build_tree(positions, jnp.ones(1), *bounding_square(positions), max_nodes=1)
+    assert_valid_tree(tree, positions)
+
+
+@pytest.mark.parametrize("position", [(0.0, 0.0), (0.3, -0.2)])
+def test_coincident_particles_in_a_bounding_square_report_the_depth_failure(position):
+    # At the origin, the root has the smallest normal half-width, and the
+    # children quickly become subnormal or zero. Construction still ends
+    # at max_depth with the depth failure.
+    positions = jnp.asarray([position, position], dtype=jnp.float32)
+    tree = build_tree(positions, jnp.ones(2), *bounding_square(positions), max_nodes=256, max_depth=40)
+    assert int(tree.status) == TreeStatus.MAX_DEPTH_EXCEEDED
+    assert assert_in_bounds(tree) == {0}
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_tree_in_a_bounding_square_satisfies_the_invariants(seed):
+    rng = np.random.default_rng(seed)
+    positions = jnp.asarray([3.7, -1.3] + 0.2 * rng.standard_normal((200, 2)), dtype=jnp.float32)
+    masses = jnp.asarray(rng.uniform(0.1, 10.0, size=200), dtype=jnp.float32)
+    root_center, root_half_width = bounding_square(positions)
+    tree = build_tree(positions, masses, root_center, root_half_width, max_nodes=2048, max_depth=20)
+
+    # The root is not dyadic, so allow for the rounding of the child centres
+    # (see test_invariants_hold_for_a_non_dyadic_root).
+    num_nodes = int(tree.num_nodes)
+    depth = np.log2(float(root_half_width) / float(tree.half_width[:num_nodes].min()))
+    max_abs_coordinate = float(jnp.abs(root_center).max() + root_half_width)
+    assert_valid_tree(tree, positions, atol=depth * np.finfo(np.float32).eps * max_abs_coordinate)
+    assert_moments(tree, positions, masses)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_non_finite_positions_in_a_bounding_square_give_their_own_status(value):
+    # The bounding square of such positions is not finite either, but the
+    # status names the positions as the cause.
+    positions = jnp.asarray([[0.0, 0.0], [value, 0.5]], dtype=jnp.float32)
+    tree = build_tree(positions, jnp.ones(2), *bounding_square(positions), max_nodes=16)
+    assert int(tree.status) == TreeStatus.NON_FINITE_POSITIONS
+
+
+def test_positions_near_the_largest_float_give_an_invalid_root():
+    # The padded half-width overflows. The tree reports this instead of
+    # building from a non-finite root.
+    largest = np.finfo(np.float32).max
+    positions = jnp.asarray([[-largest, 0.0], [largest, 0.0]], dtype=jnp.float32)
+    center, half_width = bounding_square(positions)
+    assert np.all(np.isfinite(center))
+    tree = build_tree(positions, jnp.ones(2), center, half_width, max_nodes=16)
+    assert int(tree.status) == TreeStatus.INVALID_ROOT
+
+
+@pytest.mark.parametrize("shape", [(3,), (3, 3), (0, 2)])
+def test_bounding_square_needs_at_least_one_position_of_shape_2(shape):
+    with pytest.raises(ValueError, match="positions"):
+        bounding_square(jnp.zeros(shape))
+
+
+def test_bounding_square_needs_floating_point_positions():
+    with pytest.raises(TypeError, match="positions"):
+        bounding_square(jnp.zeros((3, 2), dtype=jnp.int32))
 
 
 # Failures during construction (#99, decision 11)
