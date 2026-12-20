@@ -37,8 +37,8 @@ test = [
   "pytest",
 ]
 lint = [
-  "ruff==0.17.6",
-  "ty==1.2.0",
+  "ruff==0.17.7",
+  "ty==1.4.0",
 ]
 docs = [
   "sphinx>=5.0",
