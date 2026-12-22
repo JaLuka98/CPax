@@ -26,7 +26,14 @@ Run checks locally before opening a pull request:
    uv run ruff check .
    uv run ruff format --check .
    uv run ty check
-   uv run sphinx-build -W -b html docs/source docs/_build/html
+
+Building the documentation requires Python 3.13 or newer for Sphinx 9.2.
+Run the docs group in an isolated environment to keep your development
+environment on Python 3.12:
+
+.. code-block:: console
+
+   uv run --isolated --locked --python 3.13 --no-default-groups --group docs sphinx-build -W -b html docs/source docs/_build/html
 
 GitHub Actions runs the test suite on supported Python versions and checks
 documentation, linting, typing and distribution builds. Pull requests should
