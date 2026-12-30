@@ -233,6 +233,15 @@ def test_tree_is_a_frozen_module_and_not_a_tuple():
         tree.status = jnp.array(int(TreeStatus.MAX_DEPTH_EXCEEDED), dtype=jnp.int32)
 
 
+def test_tree_records_its_depth_limit_as_static_data():
+    tree = build(QUADRANT_POSITIONS, max_depth=7)
+    assert tree.max_depth == 7
+    assert isinstance(tree.max_depth, int)
+    # Static data is part of the tree structure rather than a leaf, so jit and
+    # vmap keep it a Python int, which can size the traversal stack.
+    assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(tree))
+
+
 # Construction
 
 
@@ -627,14 +636,14 @@ def test_root_center_must_be_two_dimensional(shape):
     with pytest.raises(ValueError, match="root_center"):
         build_tree(jnp.zeros((3, 2)), jnp.ones(3), jnp.zeros(shape), 1.0, max_nodes=16)
     with pytest.raises(ValueError, match="root_center"):
-        _empty_tree(jnp.zeros(shape), 1.0, max_nodes=16)
+        _empty_tree(jnp.zeros(shape), 1.0, max_nodes=16, max_depth=4)
 
 
 def test_root_center_of_an_empty_tree_must_be_floating_point():
     # build_tree casts the root centre to the dtype of the positions, so only
     # a direct call of _empty_tree can pass an integer centre.
     with pytest.raises(TypeError, match="root_center"):
-        _empty_tree(jnp.zeros(2, dtype=jnp.int32), 1.0, max_nodes=16)
+        _empty_tree(jnp.zeros(2, dtype=jnp.int32), 1.0, max_nodes=16, max_depth=4)
 
 
 def test_root_half_width_must_be_scalar():

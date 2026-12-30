@@ -73,6 +73,11 @@ class SpatialTree(eqx.Module):
     # Number of allocated nodes, including the root.
     num_nodes: Integer[Array, ""]
 
+    # Depth of the deepest node that construction may create (the root has
+    # depth 0). It is static, like max_nodes, the length of the node axis:
+    # it fixes the stack size of the traversal in tree_forces().
+    max_depth: int = eqx.field(static=True)
+
     # Integer TreeStatus code; anything but SUCCESS means that construction
     # could not be completed. It replaces the Boolean ``failed`` field, so
     # that a failure also names its cause.
@@ -94,10 +99,11 @@ def _empty_tree(
     root_half_width: Float[Array, ""] | float,
     *,
     max_nodes: int,
+    max_depth: int,
 ) -> SpatialTree:
     """Allocate a spatial tree containing only the root node.
 
-    Only shapes, dtypes and ``max_nodes`` are checked here, because they are
+    Only shapes, dtypes and the limits are checked here, because they are
     static. :func:`build_tree` checks the values of the root.
     """
     root_center = jnp.asarray(root_center)
@@ -111,6 +117,7 @@ def _empty_tree(
     if root_half_width.shape != ():
         raise ValueError("root_half_width must be a scalar.")
     max_nodes = positive_integer("max_nodes", max_nodes)
+    max_depth = positive_integer("max_depth", max_depth)
 
     center = jnp.zeros((max_nodes, 2), dtype=root_center.dtype).at[0].set(root_center)
     return SpatialTree(
@@ -123,6 +130,7 @@ def _empty_tree(
         center_of_mass=center,
         num_nodes=jnp.array(1, dtype=jnp.int32),
         status=jnp.array(int(TreeStatus.SUCCESS), dtype=jnp.int32),
+        max_depth=max_depth,
     )
 
 
@@ -171,14 +179,12 @@ def _insert_particle(
     tree: SpatialTree,
     positions: Float[Array, "particle 2"],
     particle: Integer[Array, ""] | int,
-    *,
-    max_depth: int,
 ) -> SpatialTree:
     """Insert one particle into ``tree``, subdividing occupied leaves.
 
-    The root has depth 0, and ``max_depth`` is the depth of the deepest node
-    that may be created. If the particle cannot be placed within ``max_depth``
-    or the node capacity, the status records the cause: the failing
+    The root has depth 0, and ``tree.max_depth`` is the depth of the deepest
+    node that may be created. If the particle cannot be placed within that
+    depth or the node capacity, the status records the cause: the failing
     subdivision writes nothing, earlier subdivisions are kept, and the
     particle is not stored. A tree that has already failed is returned
     unchanged.
@@ -193,6 +199,7 @@ def _insert_particle(
     # The particle and its position do not change during the loop, so they
     # are closed over instead of being carried in the loop state.
     position = positions[particle]
+    max_depth = tree.max_depth
 
     initial_state = InsertionState(
         tree=tree,
@@ -398,12 +405,12 @@ def build_tree(
     if masses.dtype.kind != "f":
         raise TypeError("masses must be floating-point.")
     masses = masses.astype(positions.dtype)
-    max_depth = positive_integer("max_depth", max_depth)
 
     tree = _empty_tree(
         jnp.asarray(root_center, dtype=positions.dtype),
         root_half_width,
         max_nodes=max_nodes,
+        max_depth=max_depth,
     )
 
     # Value checks become the initial status. A tree whose status is not
@@ -417,7 +424,7 @@ def build_tree(
         return tree
 
     def body(i: Integer[Array, ""], current: SpatialTree) -> SpatialTree:
-        return _insert_particle(current, positions, i, max_depth=max_depth)
+        return _insert_particle(current, positions, i)
 
     tree = jax.lax.fori_loop(0, positions.shape[0], body, tree)
     return _compute_moments(tree, positions, masses)
@@ -456,6 +463,122 @@ def bounding_square(positions: Float[Array, "particle 2"]) -> tuple[Float[Array,
     half_width = jnp.maximum(half_extent + padding, finfo.smallest_normal)
 
     return center, half_width
+
+
+def tree_forces(
+    tree: SpatialTree,
+    positions: Float[Array, "particle 2"],
+    masses: Float[Array, " particle"],
+    *,
+    opening_angle: Float[Array, ""] | float,
+    gravitational_constant: Float[Array, ""] | float,
+) -> Float[Array, "particle 2"]:
+    """Return the Barnes-Hut approximation of the gravitational force on every particle.
+
+    ``tree`` must be a successful tree built from ``positions`` and ``masses``;
+    the force on a particle is its mass times the field of the tree at its
+    position. The traversal starts at the root and opens one cell per pass.
+    Each of the cell's four children is
+
+    - skipped if it is an empty leaf or the target's own leaf;
+    - used directly if it is a leaf with another particle, which is exact,
+      or a cell that passes the opening criterion, as a monopole at its
+      centre of mass;
+    - pushed onto the stack otherwise, to be opened later.
+
+    A cell of side ``s`` whose centre of mass lies at distance ``d`` from the
+    target and at distance ``δ`` from the cell's centre passes if
+    ``θ d > s + θ δ``, that is ``d > s / θ + δ`` without a division. At
+    ``θ = 0`` no cell passes, so the forces are the exact pairwise sum. For
+    ``θ < √2``, no cell that contains the target passes, so no particle
+    attracts itself. ``BarnesHutGravity`` checks the masses and ``θ``.
+
+    The forces have the shape and floating dtype of ``positions``. The
+    traversal is a while loop, so only forward-mode derivatives work.
+    """
+    positions = _checked_positions(positions)
+    dtype = positions.dtype
+    if positions.shape[0] == 0:
+        return jnp.zeros_like(positions)
+    masses = jnp.asarray(masses, dtype=dtype)
+    opening_angle = jnp.asarray(opening_angle, dtype=dtype)
+    gravitational_constant = jnp.asarray(gravitational_constant, dtype=dtype)
+
+    # The stack holds the cells still to be opened. Opening a cell at depth k
+    # leaves at most three of its siblings on the stack at each depth from 1
+    # to k, and pushes at most four children. Only cells with children are
+    # pushed, and they lie above max_depth, so 3 * max_depth - 2 entries
+    # suffice (1 for max_depth = 1, where only the root is ever pushed); a
+    # full tree reaches that bound. The bound holds for every tree, also a
+    # failed one, because construction never goes deeper than max_depth.
+    # 1 + 3 * max_depth is the simpler expression (#99), three entries larger.
+    stack_size = 1 + 3 * tree.max_depth
+    # A root without children (N = 1) holds the target itself.
+    root_is_internal = tree.children[0, 0] != -1
+
+    def field_at(target: Integer[Array, ""]) -> Float[Array, " 2"]:
+        """Return the field of the tree at particle ``target``, divided by G."""
+        position = positions[target]
+        initial_state = TraversalState(
+            # The root is the first entry, so its index 0 is already in place.
+            stack=jnp.zeros(stack_size, dtype=jnp.int32),
+            size=root_is_internal.astype(jnp.int32),
+            field=jnp.zeros(2, dtype=dtype),
+        )
+
+        def condition(state: TraversalState) -> Bool[Array, ""]:
+            return state.size > 0
+
+        def body(state: TraversalState) -> TraversalState:
+            size = state.size - 1
+            # Only cells with children are on the stack, so all four children exist.
+            children = tree.children[state.stack[size]]
+
+            particle = tree.particle_index[children]
+            is_leaf = tree.children[children, 0] == -1
+            mass = tree.mass[children]
+            center_of_mass = tree.center_of_mass[children]
+
+            # The opening criterion for each child (see the docstring).
+            separation = center_of_mass - position
+            squared_distance = jnp.sum(separation**2, axis=-1)
+            distance = jnp.sqrt(squared_distance)
+            offset = jnp.linalg.norm(center_of_mass - tree.center[children], axis=-1)
+            side = 2 * tree.half_width[children]
+            passes = opening_angle * distance > side + opening_angle * offset
+
+            skip = is_leaf & ((particle == -1) | (particle == target))
+            interact = ~skip & (is_leaf | passes)
+            push = ~skip & ~interact
+
+            # The target's own leaf is at distance 0. The inner where() keeps
+            # it out of the division, and its derivatives finite.
+            safe_squared_distance = jnp.where(interact, squared_distance, 1)
+            weight = jnp.where(interact, mass / (safe_squared_distance * jnp.sqrt(safe_squared_distance)), 0)
+            field = state.field + jnp.sum(weight[:, None] * separation, axis=0)
+
+            # The pushed children go to consecutive entries in slot order;
+            # the others get an index past the end, and mode="drop" discards them.
+            entry = jnp.where(push, size + jnp.cumsum(push) - 1, stack_size)
+            stack = state.stack.at[entry].set(children, mode="drop")
+
+            return TraversalState(stack=stack, size=size + jnp.sum(push, dtype=jnp.int32), field=field)
+
+        return jax.lax.while_loop(condition, body, initial_state).field
+
+    targets = jnp.arange(positions.shape[0], dtype=jnp.int32)
+    field = jax.vmap(field_at)(targets)
+    return gravitational_constant * masses[:, None] * field
+
+
+class TraversalState(NamedTuple):
+    """Loop state of the traversal for one target in :func:`tree_forces`."""
+
+    # Nodes still to be opened in entries 0 to size - 1; the last is opened next.
+    stack: Integer[Array, " stack"]
+    size: Integer[Array, ""]
+    # Field of the cells used so far, divided by G.
+    field: Float[Array, " 2"]
 
 
 def _checked_positions(positions: Float[Array, "particle 2"]) -> Float[Array, "particle 2"]:
