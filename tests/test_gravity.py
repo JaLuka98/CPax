@@ -3,6 +3,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from cpax.mechanics import NewtonianSystem, PhaseSpaceState, gravitational_potential
 
@@ -27,3 +28,17 @@ def test_gravity_mechanics_integration():
     result = system.vector_field(0.0, state)
     np.testing.assert_allclose(result.q, 0.0)
     assert bool(jnp.all(jnp.isfinite(result.p)))
+
+
+@pytest.mark.parametrize(
+    ("masses", "gravitational_constant", "exception", "message"),
+    [
+        (jnp.ones((2, 1)), 1.0, ValueError, "masses must have shape"),
+        (jnp.ones(1), 1.0, ValueError, "masses must have shape"),
+        (jnp.ones(2, dtype=jnp.int32), 1.0, TypeError, "masses must be floating-point"),
+        (jnp.ones(2), jnp.ones(2), ValueError, "gravitational_constant must be scalar"),
+    ],
+)
+def test_gravitational_potential_rejects_invalid_parameters(masses, gravitational_constant, exception, message):
+    with pytest.raises(exception, match=message):
+        gravitational_potential(masses, gravitational_constant=gravitational_constant)
