@@ -82,9 +82,9 @@ def test_reference_potential_is_gravitational_potential_with_the_same_parameters
         (jnp.ones(2, dtype=jnp.int32), {}, TypeError, "masses must be floating-point"),
         (jnp.ones(2), {"gravitational_constant": jnp.ones(2)}, ValueError, "gravitational_constant must be scalar"),
         # Stricter than gravitational_potential.
-        (jnp.asarray([1.0, 0.0]), {}, ValueError, "strictly positive"),
+        (jnp.asarray([1.0, 0.0]), {}, ValueError, "masses must be finite and strictly positive"),
         (jnp.asarray([1.0, -1.0]), {}, ValueError, "strictly positive"),
-        (jnp.asarray([1.0, jnp.nan]), {}, ValueError, "finite"),
+        (jnp.asarray([1.0, jnp.nan]), {}, ValueError, "masses must be finite"),
         (jnp.ones(2), {"opening_angle": -0.1}, ValueError, "opening_angle must be a nonnegative"),
         (jnp.ones(2), {"opening_angle": float("nan")}, ValueError, "opening_angle must be a nonnegative"),
         (jnp.ones(2), {"opening_angle": True}, ValueError, "opening_angle must be a nonnegative"),

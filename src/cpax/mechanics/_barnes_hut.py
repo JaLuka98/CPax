@@ -40,9 +40,9 @@ class BarnesHutGravity(ApproximateGradientForce):
         centre of mass and its geometric centre. Smaller values are more
         accurate and slower, and ``θ = 0`` gives the exact pairwise sum. At
         the default of 0.5, the median relative force error is below 1 % for
-        512 uniform, Gaussian or clustered particles; single particles can
-        have errors of several percent. ``θ`` may be traced, for example to
-        ``vmap`` over several values.
+        512 uniform, Gaussian or clustered particles, and about 99 % of the
+        particles have an error below 10 %. ``θ`` may be traced, for example
+        to ``vmap`` over several values.
     ``gravitational_constant``
         The same default as in :func:`gravitational_potential`.
     ``max_nodes``, ``max_depth``
@@ -99,7 +99,7 @@ class BarnesHutGravity(ApproximateGradientForce):
         masses, constant = _checked_gravity_parameters(masses, gravitational_constant)
         # Stricter than gravitational_potential(): a cell needs a positive
         # mass to have a centre of mass.
-        _validate_mass(masses)
+        _validate_mass(masses, "masses")
 
         nonnegative_real("opening_angle", opening_angle)
         # The opening criterion keeps a particle out of its own cells only for
@@ -155,7 +155,8 @@ class BarnesHutGravity(ApproximateGradientForce):
 
         The tree is read-only and cannot be passed back to the calculation. A
         tree that could not be built is returned as well instead of raising an
-        error: ``tree.status`` names the cause.
+        error: ``tree.status`` names the cause. To compile this method, use
+        ``equinox.filter_jit``, because ``jax.jit`` cannot hash the masses.
         """
         q = jnp.asarray(q)
         expected_shape = (self.masses.shape[0], 2)
@@ -175,7 +176,6 @@ class BarnesHutGravity(ApproximateGradientForce):
         masses and the gravitational constant of this calculation.
         """
         del potential, params
-        q = jnp.asarray(q)
         tree = self.build_tree(q)
         forces = _tree.tree_forces(
             tree,
