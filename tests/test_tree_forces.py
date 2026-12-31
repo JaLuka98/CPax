@@ -114,7 +114,7 @@ def test_no_particles_give_an_empty_force_array():
     # bounding_square() needs a particle, so this tree has an explicit root.
     positions = jnp.zeros((0, 2), dtype=jnp.float32)
     masses = jnp.zeros(0, dtype=jnp.float32)
-    tree = build_tree(positions, masses, jnp.zeros(2), 1.0, max_nodes=1)
+    tree = build_tree(positions, masses, jnp.zeros(2), 1.0, max_nodes=1, max_depth=16)
     forces = tree_forces(tree, positions, masses, opening_angle=0.5, gravitational_constant=GRAVITATIONAL_CONSTANT)
     assert forces.shape == (0, 2)
     assert forces.dtype == jnp.float32

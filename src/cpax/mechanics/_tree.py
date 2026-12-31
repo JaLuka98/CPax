@@ -43,11 +43,8 @@ class SpatialTree(eqx.Module):
     four children or none: a row of -1 in ``children`` marks a leaf, and -1 in
     ``particle_index`` an empty leaf.
 
-    A tree is read-only: :func:`build_tree` creates it, and users only inspect
-    it. Like every public CPax type, it is an Equinox module (#99, decision 9):
-    frozen, with attribute access only, and still a JAX PyTree. A NamedTuple
-    would also be a tuple, so indexing, unpacking and the field order would
-    become part of the API.
+    A tree is read-only: users inspect it, but never create or change one.
+    Like every public CPax type, it is an Equinox module and a JAX PyTree.
     """
 
     # The jaxtyping annotations document shapes; they are not checked at
@@ -79,8 +76,7 @@ class SpatialTree(eqx.Module):
     max_depth: int = eqx.field(static=True)
 
     # Integer TreeStatus code; anything but SUCCESS means that construction
-    # could not be completed. It replaces the Boolean ``failed`` field, so
-    # that a failure also names its cause.
+    # could not be completed.
     status: Integer[Array, ""]
 
     @property
@@ -175,6 +171,21 @@ def _child_geometry(
     return child_center, child_half_width
 
 
+class _InsertionState(NamedTuple):
+    """Loop state of :func:`_insert_particle`.
+
+    A NamedTuple is a JAX PyTree without extra registration, unlike a plain
+    dataclass, so it can be the carry of ``lax.while_loop`` directly.
+    """
+
+    tree: SpatialTree
+    # The node the particle has reached and its depth (the root has depth 0).
+    node: Integer[Array, ""]
+    depth: Integer[Array, ""]
+    # Whether the particle has been stored in a leaf.
+    done: Bool[Array, ""]
+
+
 def _insert_particle(
     tree: SpatialTree,
     positions: Float[Array, "particle 2"],
@@ -201,32 +212,32 @@ def _insert_particle(
     position = positions[particle]
     max_depth = tree.max_depth
 
-    initial_state = InsertionState(
+    initial_state = _InsertionState(
         tree=tree,
         node=jnp.array(0, dtype=jnp.int32),
         depth=jnp.array(0, dtype=jnp.int32),
         done=jnp.array(False),
     )
 
-    def condition(state: InsertionState) -> Bool[Array, ""]:
+    def condition(state: _InsertionState) -> Bool[Array, ""]:
         # Run until the particle is placed or construction has failed. The
         # depth limit is checked before each subdivision (see handle_leaf):
         # ending the loop at max_depth would drop the particle silently.
         return ~state.done & ~state.tree.failed
 
-    def body(state: InsertionState) -> InsertionState:
+    def body(state: _InsertionState) -> _InsertionState:
         is_internal = jnp.any(state.tree.children[state.node] != -1)
 
-        def descend(state: InsertionState) -> InsertionState:
+        def descend(state: _InsertionState) -> _InsertionState:
             tree = state.tree
             slot = _child_slot(position, tree.center[state.node])
 
             return state._replace(node=tree.children[state.node, slot], depth=state.depth + 1)
 
-        def handle_leaf(state: InsertionState) -> InsertionState:
+        def handle_leaf(state: _InsertionState) -> _InsertionState:
             is_empty = state.tree.particle_index[state.node] == -1
 
-            def insert_here(state: InsertionState) -> InsertionState:
+            def insert_here(state: _InsertionState) -> _InsertionState:
                 tree = state.tree
                 new_particle_index = tree.particle_index.at[state.node].set(particle)
 
@@ -234,7 +245,7 @@ def _insert_particle(
                     tree=dataclasses.replace(tree, particle_index=new_particle_index), done=jnp.array(True)
                 )
 
-            def subdivide(state: InsertionState) -> InsertionState:
+            def subdivide(state: _InsertionState) -> _InsertionState:
                 tree, node = state.tree, state.node
 
                 # The four children are appended in slot order: the child in
@@ -276,7 +287,7 @@ def _insert_particle(
                 # particle went into the same slot.
                 return state._replace(tree=new_tree, node=new_child_indices[particle_slot], depth=state.depth + 1)
 
-            def fail(state: InsertionState) -> InsertionState:
+            def fail(state: _InsertionState) -> _InsertionState:
                 # At max_depth, more nodes would not help, so the depth
                 # failure takes precedence when both limits are reached.
                 status = jnp.where(
@@ -294,7 +305,7 @@ def _insert_particle(
             max_nodes = state.tree.children.shape[0]
             can_subdivide = (state.depth < max_depth) & (state.tree.num_nodes + 4 <= max_nodes)
 
-            def subdivide_or_fail(state: InsertionState) -> InsertionState:
+            def subdivide_or_fail(state: _InsertionState) -> _InsertionState:
                 return jax.lax.cond(can_subdivide, subdivide, fail, state)
 
             return jax.lax.cond(is_empty, insert_here, subdivide_or_fail, state)
@@ -302,22 +313,6 @@ def _insert_particle(
         return jax.lax.cond(is_internal, descend, handle_leaf, state)
 
     return jax.lax.while_loop(condition, body, initial_state).tree
-
-
-class InsertionState(NamedTuple):
-    """Loop state of :func:`_insert_particle`.
-
-    A NamedTuple is a JAX PyTree without extra registration, unlike a plain
-    dataclass, so it can be the carry of ``lax.while_loop`` directly. It is
-    private, so its tuple behaviour is not part of any API.
-    """
-
-    tree: SpatialTree
-    # The node the particle has reached and its depth (the root has depth 0).
-    node: Integer[Array, ""]
-    depth: Integer[Array, ""]
-    # Whether the particle has been stored in a leaf.
-    done: Bool[Array, ""]
 
 
 def _compute_moments(
@@ -375,7 +370,7 @@ def build_tree(
     root_half_width: Float[Array, ""] | float,
     *,
     max_nodes: int,
-    max_depth: int = 16,
+    max_depth: int,
 ) -> SpatialTree:
     """Construct a spatial tree and its moments from particle positions and masses.
 
@@ -465,6 +460,16 @@ def bounding_square(positions: Float[Array, "particle 2"]) -> tuple[Float[Array,
     return center, half_width
 
 
+class _TraversalState(NamedTuple):
+    """Loop state of the traversal for one target in :func:`tree_forces`."""
+
+    # Nodes still to be opened in entries 0 to size - 1; the last is opened next.
+    stack: Integer[Array, " stack"]
+    size: Integer[Array, ""]
+    # Field of the cells used so far, divided by G.
+    field: Float[Array, " 2"]
+
+
 def tree_forces(
     tree: SpatialTree,
     positions: Float[Array, "particle 2"],
@@ -519,17 +524,17 @@ def tree_forces(
     def field_at(target: Integer[Array, ""]) -> Float[Array, " 2"]:
         """Return the field of the tree at particle ``target``, divided by G."""
         position = positions[target]
-        initial_state = TraversalState(
+        initial_state = _TraversalState(
             # The root is the first entry, so its index 0 is already in place.
             stack=jnp.zeros(stack_size, dtype=jnp.int32),
             size=root_is_internal.astype(jnp.int32),
             field=jnp.zeros(2, dtype=dtype),
         )
 
-        def condition(state: TraversalState) -> Bool[Array, ""]:
+        def condition(state: _TraversalState) -> Bool[Array, ""]:
             return state.size > 0
 
-        def body(state: TraversalState) -> TraversalState:
+        def body(state: _TraversalState) -> _TraversalState:
             size = state.size - 1
             # Only cells with children are on the stack, so all four children exist.
             children = tree.children[state.stack[size]]
@@ -562,23 +567,13 @@ def tree_forces(
             entry = jnp.where(push, size + jnp.cumsum(push) - 1, stack_size)
             stack = state.stack.at[entry].set(children, mode="drop")
 
-            return TraversalState(stack=stack, size=size + jnp.sum(push, dtype=jnp.int32), field=field)
+            return _TraversalState(stack=stack, size=size + jnp.sum(push, dtype=jnp.int32), field=field)
 
         return jax.lax.while_loop(condition, body, initial_state).field
 
     targets = jnp.arange(positions.shape[0], dtype=jnp.int32)
     field = jax.vmap(field_at)(targets)
     return gravitational_constant * masses[:, None] * field
-
-
-class TraversalState(NamedTuple):
-    """Loop state of the traversal for one target in :func:`tree_forces`."""
-
-    # Nodes still to be opened in entries 0 to size - 1; the last is opened next.
-    stack: Integer[Array, " stack"]
-    size: Integer[Array, ""]
-    # Field of the cells used so far, divided by G.
-    field: Float[Array, " 2"]
 
 
 def _checked_positions(positions: Float[Array, "particle 2"]) -> Float[Array, "particle 2"]:

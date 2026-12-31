@@ -483,7 +483,7 @@ def test_bounding_square_of_equal_positions_has_a_positive_half_width(position, 
 
 def test_one_particle_in_a_bounding_square_is_stored_in_the_root():
     positions = jnp.asarray([[0.3, -0.2]], dtype=jnp.float32)
-    tree = build_tree(positions, jnp.ones(1), *bounding_square(positions), max_nodes=1)
+    tree = build_tree(positions, jnp.ones(1), *bounding_square(positions), max_nodes=1, max_depth=16)
     assert_valid_tree(tree, positions)
 
 
@@ -520,7 +520,7 @@ def test_non_finite_positions_in_a_bounding_square_give_their_own_status(value):
     # The bounding square of such positions is not finite either, but the
     # status names the positions as the cause.
     positions = jnp.asarray([[0.0, 0.0], [value, 0.5]], dtype=jnp.float32)
-    tree = build_tree(positions, jnp.ones(2), *bounding_square(positions), max_nodes=16)
+    tree = build_tree(positions, jnp.ones(2), *bounding_square(positions), max_nodes=16, max_depth=16)
     assert int(tree.status) == TreeStatus.NON_FINITE_POSITIONS
 
 
@@ -531,7 +531,7 @@ def test_positions_near_the_largest_float_give_an_invalid_root():
     positions = jnp.asarray([[-largest, 0.0], [largest, 0.0]], dtype=jnp.float32)
     center, half_width = bounding_square(positions)
     assert np.all(np.isfinite(center))
-    tree = build_tree(positions, jnp.ones(2), center, half_width, max_nodes=16)
+    tree = build_tree(positions, jnp.ones(2), center, half_width, max_nodes=16, max_depth=16)
     assert int(tree.status) == TreeStatus.INVALID_ROOT
 
 
@@ -612,29 +612,29 @@ def test_construction_stops_at_the_first_failure():
 @pytest.mark.parametrize("shape", [(3,), (3, 1), (3, 3), (3, 2, 1)])
 def test_positions_must_have_shape_n_by_2(shape):
     with pytest.raises(ValueError, match="positions"):
-        build_tree(jnp.zeros(shape), jnp.ones(3), jnp.zeros(2), 1.0, max_nodes=16)
+        build_tree(jnp.zeros(shape), jnp.ones(3), jnp.zeros(2), 1.0, max_nodes=16, max_depth=16)
 
 
 def test_positions_must_be_floating_point():
     with pytest.raises(TypeError, match="positions"):
-        build_tree(jnp.zeros((3, 2), dtype=jnp.int32), jnp.ones(3), jnp.zeros(2), 1.0, max_nodes=16)
+        build_tree(jnp.zeros((3, 2), dtype=jnp.int32), jnp.ones(3), jnp.zeros(2), 1.0, max_nodes=16, max_depth=16)
 
 
 @pytest.mark.parametrize("shape", [(), (2,), (4,), (3, 1)])
 def test_masses_must_have_one_entry_per_particle(shape):
     with pytest.raises(ValueError, match="masses"):
-        build_tree(jnp.zeros((3, 2)), jnp.ones(shape), jnp.zeros(2), 1.0, max_nodes=16)
+        build_tree(jnp.zeros((3, 2)), jnp.ones(shape), jnp.zeros(2), 1.0, max_nodes=16, max_depth=16)
 
 
 def test_masses_must_be_floating_point():
     with pytest.raises(TypeError, match="masses"):
-        build_tree(jnp.zeros((3, 2)), jnp.ones(3, dtype=jnp.int32), jnp.zeros(2), 1.0, max_nodes=16)
+        build_tree(jnp.zeros((3, 2)), jnp.ones(3, dtype=jnp.int32), jnp.zeros(2), 1.0, max_nodes=16, max_depth=16)
 
 
 @pytest.mark.parametrize("shape", [(1,), (3,), (2, 1)])
 def test_root_center_must_be_two_dimensional(shape):
     with pytest.raises(ValueError, match="root_center"):
-        build_tree(jnp.zeros((3, 2)), jnp.ones(3), jnp.zeros(shape), 1.0, max_nodes=16)
+        build_tree(jnp.zeros((3, 2)), jnp.ones(3), jnp.zeros(shape), 1.0, max_nodes=16, max_depth=16)
     with pytest.raises(ValueError, match="root_center"):
         _empty_tree(jnp.zeros(shape), 1.0, max_nodes=16, max_depth=4)
 
@@ -648,7 +648,7 @@ def test_root_center_of_an_empty_tree_must_be_floating_point():
 
 def test_root_half_width_must_be_scalar():
     with pytest.raises(ValueError, match="root_half_width"):
-        build_tree(jnp.zeros((3, 2)), jnp.ones(3), jnp.zeros(2), jnp.ones(2), max_nodes=16)
+        build_tree(jnp.zeros((3, 2)), jnp.ones(3), jnp.zeros(2), jnp.ones(2), max_nodes=16, max_depth=16)
 
 
 @pytest.mark.parametrize("name", ["max_nodes", "max_depth"])
@@ -754,7 +754,7 @@ def test_tree_geometry_has_the_dtype_of_the_positions():
     with jax.enable_x64(True):
         positions = jnp.asarray(rng.uniform(-1.0, 1.0, size=(50, 2)), dtype=jnp.float64)
         masses = jnp.asarray(rng.uniform(0.1, 10.0, size=50), dtype=jnp.float64)
-        tree = build_tree(positions, masses, jnp.zeros(2, dtype=jnp.float64), 1.0, max_nodes=512)
+        tree = build_tree(positions, masses, jnp.zeros(2, dtype=jnp.float64), 1.0, max_nodes=512, max_depth=16)
         assert tree.center.dtype == jnp.float64
         assert tree.half_width.dtype == jnp.float64
         assert tree.mass.dtype == jnp.float64
@@ -766,12 +766,14 @@ def test_tree_geometry_has_the_dtype_of_the_positions():
         assert_moments(tree, positions, masses, rtol=1e-13)
 
         coincident = build_tree(
-            jnp.asarray(COINCIDENT_PAIR, dtype=jnp.float64), masses[:2], jnp.zeros(2), 1.0, max_nodes=512
+            jnp.asarray(COINCIDENT_PAIR, dtype=jnp.float64), masses[:2], jnp.zeros(2), 1.0, max_nodes=512, max_depth=16
         )
         assert int(coincident.status) == TreeStatus.MAX_DEPTH_EXCEEDED
 
         # A float64 root or float64 masses do not promote a float32 tree.
-        single = build_tree(positions.astype(jnp.float32), masses, jnp.zeros(2, dtype=jnp.float64), 1.0, max_nodes=512)
+        single = build_tree(
+            positions.astype(jnp.float32), masses, jnp.zeros(2, dtype=jnp.float64), 1.0, max_nodes=512, max_depth=16
+        )
         assert single.center.dtype == jnp.float32
         assert single.mass.dtype == jnp.float32
         assert single.center_of_mass.dtype == jnp.float32
