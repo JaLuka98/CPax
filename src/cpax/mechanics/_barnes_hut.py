@@ -22,10 +22,13 @@ class BarnesHutGravity(ApproximateGradientForce):
     """Barnes-Hut tree approximation of :func:`gravitational_potential` forces in 2D.
 
     Every evaluation builds a quadtree of the particles and replaces distant
-    groups of particles by their total mass at their centre of mass, which
-    costs O(N log N) instead of O(N^2) (Barnes & Hut 1986). The positions have
-    shape ``(N, 2)``, and the forces their shape and dtype. Like the reference
-    potential, the force is unsoftened.
+    groups of particles by their total mass at their centre of mass (Barnes &
+    Hut 1986). The positions have shape ``(N, 2)``, and the forces their shape
+    and dtype. Like the reference potential, the force is unsoftened.
+
+    The algorithm needs O(N log N) operations instead of O(N^2). This version
+    puts correctness first: it inserts the particles one by one, and the time
+    to build the tree also grows with ``max_nodes``.
 
     ``masses``
         Particle masses of shape ``(N,)`` with ``N >= 2``, finite and
@@ -43,9 +46,18 @@ class BarnesHutGravity(ApproximateGradientForce):
     ``gravitational_constant``
         The same default as in :func:`gravitational_potential`.
     ``max_nodes``, ``max_depth``
-        Static limits of the tree. By default, ``max_nodes`` follows from the
-        number of particles, and ``max_depth`` from the dtype of the positions:
-        the smallest cells are as small as the resolution of the coordinates.
+        Static limits of the tree. By default, ``max_depth`` follows from the
+        dtype of the positions: the smallest cells are as small as the
+        resolution of the coordinates. The default ``max_nodes`` is
+        ``1 + 4 * max_depth + 8 * N``. Scattered particles need about 3 nodes
+        per particle, and particles along a line or a circle up to 7. A pair
+        that is ``k`` times closer than its neighbours adds about
+        ``4 * log2(k)`` nodes.
+
+    The number of nodes changes during a simulation, mostly through close
+    pairs, but ``max_nodes`` cannot. ``build_tree(q).num_nodes`` is therefore
+    the requirement at ``q`` only. :meth:`worst_case_max_nodes` is enough for
+    all positions, at the price of a slower tree construction.
 
     Values are checked when they are concrete; traced masses and opening
     angles are not checked.
@@ -113,6 +125,31 @@ class BarnesHutGravity(ApproximateGradientForce):
         """
         return gravitational_potential(self.masses, gravitational_constant=self.gravitational_constant)
 
+    @staticmethod
+    def worst_case_max_nodes(num_particles: int, max_depth: int | None = None) -> int:
+        """Return a ``max_nodes`` that is enough for all positions of ``num_particles`` particles.
+
+        With this capacity, a tree of at most ``max_depth`` levels never runs
+        out of nodes, however the particles move::
+
+            max_nodes = BarnesHutGravity.worst_case_max_nodes(len(masses))
+            gravity = BarnesHutGravity(masses, max_nodes=max_nodes)
+
+        Pass ``max_depth`` if the calculation sets it. The default is that of
+        positions with JAX's current default floating dtype: 24 for float32,
+        and 53 for float64 with x64 enabled. The result is 33 to 49 nodes per
+        particle for float32 and 90 to 107 for float64 (up to 100,000
+        particles), several times the default capacity.
+        """
+        num_particles = positive_integer("num_particles", num_particles)
+        if max_depth is None:
+            max_depth = _default_max_depth(jnp.result_type(float))
+        max_depth = positive_integer("max_depth", max_depth)
+        # Only a cell with at least two particles is subdivided, into four
+        # nodes. Depth k has 4**k cells, and N particles fill at most N // 2
+        # of them with two or more. Cells at max_depth are not subdivided.
+        return 1 + 4 * sum(min(4**depth, num_particles // 2) for depth in range(max_depth))
+
     def build_tree(self, q: Float[Array, "particle 2"]) -> SpatialTree:
         """Return the tree that a force evaluation at ``q`` uses, for inspection and plotting.
 
@@ -169,9 +206,9 @@ def _default_max_nodes(num_particles: int, max_depth: int) -> int:
     four nodes per level, at most ``4 * max_depth``. The second term covers one
     such chain, so that two particles always reach the depth limit first.
     """
-    # Provisional until the calibration of #99 (decision 6). Many tight pairs
-    # need more: 20 to 30 nodes per particle if all particles form pairs with a
-    # separation of 1e-5 of the system size.
+    # A compromise (#99, decision 6): the worst case needs several times more
+    # nodes (see worst_case_max_nodes), and spare capacity slows down the
+    # insertion. Many tight pairs exceed this default.
     return 1 + 4 * max_depth + 8 * num_particles
 
 
@@ -189,15 +226,17 @@ def _report_failure(tree: SpatialTree, forces: Float[Array, "particle 2"]) -> Fl
     # Equinox overwrites what it checks, and the traversal of an overwritten
     # tree might not end. The traversal of a failed tree is safe.
     max_nodes = tree.children.shape[0]
-    return eqx.branched_error_if(forces, failed, index, _failure_messages(max_nodes, tree.max_depth))
+    return eqx.branched_error_if(forces, failed, index, _failure_messages(forces.shape[0], max_nodes, tree.max_depth))
 
 
-def _failure_messages(max_nodes: int, max_depth: int) -> list[str]:
+def _failure_messages(num_particles: int, max_nodes: int, max_depth: int) -> list[str]:
     """Return the error message for every :class:`TreeStatus`, indexed by its code."""
+    worst_case = BarnesHutGravity.worst_case_max_nodes(num_particles, max_depth)
     messages = {
         TreeStatus.NODE_CAPACITY_EXCEEDED: (
-            f"node capacity exceeded: the tree needs more than max_nodes={max_nodes} nodes. Increase max_nodes. "
-            "If that does not help, look for particles that coincide or nearly coincide: "
+            f"node capacity exceeded: the tree needs more than max_nodes={max_nodes} nodes. Increase max_nodes; "
+            f"{worst_case} is enough for all positions (BarnesHutGravity.worst_case_max_nodes). "
+            "Particles that coincide or nearly coincide need the most nodes: "
             "each such pair uses four nodes per level of the tree."
         ),
         TreeStatus.MAX_DEPTH_EXCEEDED: (

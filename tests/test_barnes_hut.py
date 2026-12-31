@@ -19,7 +19,7 @@ from cpax.mechanics import (
     gravitational_potential,
 )
 from cpax.mechanics._barnes_hut import BarnesHutGravity
-from cpax.mechanics._tree import TreeStatus, tree_forces
+from cpax.mechanics._tree import TreeStatus, build_tree, tree_forces
 from cpax.solvers import VelocityVerlet
 
 
@@ -236,10 +236,47 @@ def test_explicit_limits_are_used():
     assert tree.max_depth == 7
 
 
+def test_worst_case_capacity_is_reached_but_never_exceeded():
+    # One pair in each of the 16 cells at depth 2, so that no cell of the
+    # upper levels is wasted. Each pair shares a cell down to max_depth - 1.
+    max_depth = 8
+    spacing = 2.0 / 2**max_depth
+    corners = -1.0 + 0.5 * np.stack(np.meshgrid(np.arange(4), np.arange(4)), axis=-1).reshape(-1, 2)
+    pairs = np.concatenate([corners + 0.5 * spacing, corners + 1.5 * spacing])
+    positions, masses = jnp.asarray(pairs, dtype=jnp.float32), jnp.ones(32, dtype=jnp.float32)
+
+    bound = BarnesHutGravity.worst_case_max_nodes(32, max_depth)
+    tree = build_tree(positions, masses, jnp.zeros(2), 1.0, max_nodes=bound, max_depth=max_depth)
+    assert int(tree.status) == TreeStatus.SUCCESS
+    assert int(tree.num_nodes) == bound
+
+
+@pytest.mark.parametrize(("x64", "max_depth"), [(False, 24), (True, 53)])
+def test_worst_case_capacity_uses_the_default_depth(x64, max_depth):
+    with jax.enable_x64(x64):
+        assert BarnesHutGravity.worst_case_max_nodes(2) == 1 + 4 * max_depth
+        assert BarnesHutGravity.worst_case_max_nodes(100) == BarnesHutGravity.worst_case_max_nodes(100, max_depth)
+
+
+def test_worst_case_capacity_fits_pairs_that_exceed_the_default():
+    q, _ = clustered(64, 15)
+    q = jnp.concatenate([q, q + 1e-6])
+    masses = jnp.ones(128)
+    assert int(BarnesHutGravity(masses).build_tree(q).status) == TreeStatus.NODE_CAPACITY_EXCEEDED
+    max_nodes = BarnesHutGravity.worst_case_max_nodes(128)
+    assert int(BarnesHutGravity(masses, max_nodes=max_nodes).build_tree(q).status) == TreeStatus.SUCCESS
+
+
+@pytest.mark.parametrize("arguments", [(0,), (2.0,), (4, 0)])
+def test_worst_case_capacity_rejects_invalid_arguments(arguments):
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        BarnesHutGravity.worst_case_max_nodes(*arguments)
+
+
 # Reporting a tree that cannot be built
 
 FAILURES = [
-    pytest.param({"max_nodes": 4}, SEPARATE, r"node capacity exceeded.*max_nodes=4 .*Increase max_nodes", id="nodes"),
+    pytest.param({"max_nodes": 4}, SEPARATE, r"node capacity exceeded.*max_nodes=4 .*; 189 is enough", id="nodes"),
     pytest.param({"max_depth": 9}, COINCIDENT, r"maximum depth exceeded.*max_depth=9\..*coincide", id="depth"),
     pytest.param(
         # The extreme particles lie at plus and minus the largest float32.
