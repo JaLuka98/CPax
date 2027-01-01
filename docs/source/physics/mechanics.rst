@@ -3,8 +3,8 @@ Mechanics
 
 The ``cpax.mechanics`` package provides ``NewtonianSystem``,
 ``ForcedNewtonianSystem``, ``HamiltonianSystem``, canonical
-``PhaseSpaceState``, an unsoftened Newtonian gravitational potential, and a
-Barnes--Hut approximation of its force in two dimensions.
+``PhaseSpaceState``, a Newtonian gravitational potential with optional
+softening, and a Barnes--Hut approximation of its force in two dimensions.
 For runnable pendulum, coupled-oscillator and Duffing demonstrations, see
 :doc:`../examples/mechanics`.
 
@@ -229,8 +229,7 @@ Every calculation must satisfy the following contract:
   zero), so that convergence towards ``-grad(V)`` can be tested.
 * The reference potential must describe the *same* model that the
   calculation approximates: the same gravitating masses, gravitational
-  constant and softening. CPax's ``gravitational_potential`` is unsoftened;
-  a softened tree code needs a correspondingly softened reference potential.
+  constant and softening.
 
 ``BarnesHutGravity`` is a complete example of an approximate calculation; see
 :ref:`barnes-hut-gravity`. A fast multipole method would subclass
@@ -281,10 +280,50 @@ units, solar masses and years; another value may be supplied explicitly.
 
 The diagonal self-interaction terms are excluded before differentiating
 the pairwise distances. Two *distinct* bodies at the same coordinates
-are still physically singular: there is no automatic collision softening.
+are still physically singular, unless the interaction is softened (see below).
 The :doc:`../examples/advanced` page illustrates a planetary system. For many
 particles in a plane, :ref:`barnes-hut-gravity` approximates the same force
 without storing all pairs.
+
+Softening
+~~~~~~~~~
+
+Gravity is unsoftened by default. The optional ``softening`` length ``ε``
+replaces the distance ``r`` of every pair by ``sqrt(r**2 + ε**2)`` (Plummer
+softening):
+
+.. math::
+
+   V_\varepsilon(q) = -G \sum_{i<j}
+   \frac{m_i m_j}{\sqrt{r_{ij}^2 + \varepsilon^2}}.
+
+.. code-block:: python
+
+   softened = NewtonianSystem(
+       potential=gravitational_potential(masses, softening=0.05),
+       mass=masses,
+   )
+
+At separations much larger than ``ε``, this is Newtonian gravity. At smaller
+separations, the force stays bounded and vanishes at ``r = 0``. Each particle
+then attracts the others like a sphere of size ``ε`` (a Plummer sphere) and not
+like a point.
+
+* **Use it for collisionless systems** such as galaxies, star clusters or
+  dark-matter haloes, where the particles sample a smooth mass distribution.
+  Close encounters of two such particles are artefacts of the sampling: they
+  scatter the particles and require tiny time steps.
+* **Do not use it for real point masses** such as planets or a binary star. It
+  changes their orbits.
+
+The choice of ``ε`` is a compromise. A larger value reduces the noise and allows
+larger time steps, but it makes the force too weak at separations up to a few
+``ε``. CPax does not choose ``ε`` for you. To see whether a result depends on
+it, repeat the simulation with a smaller and a larger value.
+
+The softened force is still the exact gradient of a smooth potential, so
+``VelocityVerlet`` remains symplectic. ``system.energy(state)`` contains the
+softening as well: it is the energy that the softened model conserves.
 
 .. _barnes-hut-gravity:
 
@@ -330,8 +369,9 @@ of three-dimensional space. Every force evaluation does the following:
    )
 
 Only the masses are required. ``reference_potential()`` returns
-``gravitational_potential`` with the same masses and gravitational constant,
-so the model and its approximation cannot disagree.
+``gravitational_potential`` with the same masses, gravitational constant and
+softening, so the model and its approximation cannot disagree. The
+:doc:`../examples/barnes_hut_cluster` example simulates a star cluster.
 
 **When to use it.** This version is a correct and tested reference
 implementation, not a fast one. It inserts the particles one by one, and the
@@ -357,8 +397,8 @@ large errors for cells whose mass is concentrated near an edge
 
 Smaller angles are more accurate and slower. At ``θ = 0``, every cell is
 opened, and the result is the exact pairwise sum up to round-off. The table
-shows the relative force error for 512 particles in single precision,
-distributed uniformly, as a Gaussian, or in four clusters:
+shows the relative force error for 512 particles in single precision without
+softening, distributed uniformly, as a Gaussian, or in four clusters:
 
 .. list-table::
    :header-rows: 1
@@ -396,9 +436,9 @@ once:
 
    exact, *approximate = jax.vmap(force)(jnp.array([0.0, 0.25, 0.5, 1.0]))
 
-The force is unsoftened, like the reference potential. Close encounters need
-small time steps with either of them. Optional softening is tracked in
-`issue #100 <https://github.com/JaLuka98/CPax/issues/100>`_.
+``BarnesHutGravity(masses, softening=...)`` softens the force as described
+above, for single particles and for whole cells. The opening criterion does not
+depend on the softening.
 
 Conservation laws and solvers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -440,8 +480,8 @@ A tree that cannot be built raises an error that names the cause:
 
 * **Node capacity exceeded:** increase ``max_nodes``.
 * **Maximum depth exceeded:** two particles coincide or are too close to be
-  separated. Unsoftened gravity is singular for coincident particles. If they
-  are distinct, increase ``max_depth`` or use double precision.
+  separated, which softening does not change. If they are distinct, increase
+  ``max_depth`` or use double precision.
 
 The cause depends on the positions, so the error appears while the compiled
 code runs. This has some consequences:
