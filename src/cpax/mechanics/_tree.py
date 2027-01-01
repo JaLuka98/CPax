@@ -18,65 +18,79 @@ class TreeStatus(IntEnum):
     Construction stops at the first failure, so the status names exactly one
     cause. Like :class:`cpax.results.SolutionStatus`, the code is stored as an
     integer array, so that it can be inspected under JAX transformations.
+
+    ``SUCCESS``
+        The tree contains every particle.
+    ``NODE_CAPACITY_EXCEEDED``
+        Subdividing a leaf needs four more nodes than ``max_nodes`` allows.
+    ``MAX_DEPTH_EXCEEDED``
+        Two particles share a leaf at ``max_depth``, for example coincident
+        particles.
+    ``NON_FINITE_POSITIONS``
+        A particle coordinate is NaN or infinite.
+    ``INVALID_ROOT``
+        The root centre is not finite, or its half-width is not positive and
+        finite.
+    ``PARTICLE_OUTSIDE_ROOT``
+        A particle lies outside the closed root square.
     """
 
     SUCCESS = 0
-    # Subdividing a leaf needs four more nodes than ``max_nodes`` allows.
     NODE_CAPACITY_EXCEEDED = 1
-    # Two particles share a leaf at ``max_depth``, for example coincident particles.
     MAX_DEPTH_EXCEEDED = 2
-    # A particle coordinate is NaN or infinite.
     NON_FINITE_POSITIONS = 3
-    # The root centre is not finite, or its half-width is not positive and finite.
     INVALID_ROOT = 4
-    # A particle lies outside the closed root square.
     PARTICLE_OUTSIDE_ROOT = 5
 
 
 class SpatialTree(eqx.Module):
     """Flat-array representation of a 2D spatial tree (quadtree).
 
-    Every per-node array has the fixed length ``max_nodes`` along its ``node``
+    ``BarnesHutGravity.build_tree`` returns a tree for inspection and
+    plotting. A tree is read-only: users never create or change one. Like
+    every public CPax type, it is an Equinox module and a JAX PyTree.
+
+    Every per-node array has the fixed length ``max_nodes`` along its first
     axis, and only the first ``num_nodes`` entries are in use. Node 0 is the
     root. Subdividing a leaf appends its four children after the nodes in use,
     so every child has a higher index than its parent. A node has either all
-    four children or none: a row of -1 in ``children`` marks a leaf, and -1 in
-    ``particle_index`` an empty leaf.
+    four children or none.
 
-    A tree is read-only: users inspect it, but never create or change one.
-    Like every public CPax type, it is an Equinox module and a JAX PyTree.
+    ``children``
+        Node indices of the upper-left, upper-right, lower-left and
+        lower-right child, in this order. A row of -1 marks a leaf.
+    ``particle_index``
+        Index of the particle in an occupied leaf; -1 for all other nodes.
+    ``center``, ``half_width``
+        Centre and half-width of each node's closed square.
+    ``mass``, ``center_of_mass``
+        Total mass of the particles in each node and their centre of mass. A
+        node without mass (an empty leaf or an unused node) has its geometric
+        centre as its centre of mass.
+    ``num_nodes``
+        Number of nodes in use, including the root.
+    ``max_depth``
+        Depth of the deepest node that construction may create. The root has
+        depth 0.
+    ``status``
+        Integer :class:`TreeStatus` code. Anything but ``SUCCESS`` means that
+        construction could not be completed.
     """
 
     # The jaxtyping annotations document shapes; they are not checked at
     # runtime. "node" has length max_nodes.
 
-    # Node indices of the children in slot order (see _child_slot); -1 for leaves.
     children: Integer[Array, "node 4"]
-
-    # Particle index for occupied leaves; -1 otherwise.
     particle_index: Integer[Array, " node"]
-
-    # Geometry of each node: the centre and half-width of its closed square.
     center: Float[Array, "node 2"]
     half_width: Float[Array, " node"]
-
-    # Monopole moments for the force calculation: the total mass of the
-    # particles in each node and their centre of mass. A node without mass
-    # (an empty leaf or an unused node) has its geometric centre as its
-    # centre of mass.
+    # The monopole moments for the force calculation.
     mass: Float[Array, " node"]
     center_of_mass: Float[Array, "node 2"]
-
-    # Number of allocated nodes, including the root.
     num_nodes: Integer[Array, ""]
-
-    # Depth of the deepest node that construction may create (the root has
-    # depth 0). It is static, like max_nodes, the length of the node axis:
-    # it fixes the stack size of the traversal in tree_forces().
+    # Static, like max_nodes, the length of the node axis: it fixes the stack
+    # size of the traversal in tree_forces().
     max_depth: int = eqx.field(static=True)
-
-    # Integer TreeStatus code; anything but SUCCESS means that construction
-    # could not be completed.
     status: Integer[Array, ""]
 
     @property

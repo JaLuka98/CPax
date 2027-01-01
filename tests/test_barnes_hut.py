@@ -11,15 +11,18 @@ import numpy as np
 import pytest
 
 import cpax
+from cpax import mechanics
 from cpax.mechanics import (
     ApproximateGradientForce,
     AutodiffForce,
+    BarnesHutGravity,
     NewtonianSystem,
     PhaseSpaceState,
+    SpatialTree,
+    TreeStatus,
     gravitational_potential,
 )
-from cpax.mechanics._barnes_hut import BarnesHutGravity
-from cpax.mechanics._tree import TreeStatus, build_tree, tree_forces
+from cpax.mechanics._tree import build_tree, tree_forces
 from cpax.solvers import VelocityVerlet
 
 
@@ -45,6 +48,16 @@ def exact_forces(gravity, q):
 # Four particles, two of them coincident, and four that are easy to separate.
 SEPARATE = jnp.asarray([[0.0, 0.0], [1.0, 0.1], [0.2, 1.0], [0.7, 0.6]], dtype=jnp.float32)
 COINCIDENT = SEPARATE.at[3].set(SEPARATE[0])
+
+
+# Public names
+
+
+def test_the_tree_can_be_inspected_but_not_constructed_through_the_public_api():
+    assert {"BarnesHutGravity", "SpatialTree", "TreeStatus"} <= set(mechanics.__all__)
+    assert isinstance(BarnesHutGravity(jnp.ones(4)).build_tree(SEPARATE), SpatialTree)
+    # The functions that build and traverse a tree stay private (#99, decision 2).
+    assert not any(hasattr(mechanics, name) for name in ("build_tree", "bounding_square", "tree_forces"))
 
 
 # Construction and validation
@@ -342,7 +355,7 @@ def test_equinox_can_replace_the_error_by_nan_forces():
     # catches a traversal that does not end because the tree was overwritten.
     script = """
 import jax.numpy as jnp
-from cpax.mechanics._barnes_hut import BarnesHutGravity
+from cpax.mechanics import BarnesHutGravity
 # The first and last particle coincide, so the tree fails with and without a
 # subdivided root.
 q = jnp.asarray([[0.0, 0.0], [1.0, 0.1], [0.2, 1.0], [0.0, 0.0]])
