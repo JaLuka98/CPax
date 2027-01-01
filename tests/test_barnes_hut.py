@@ -68,6 +68,7 @@ def test_masses_are_the_only_required_argument():
     gravity = BarnesHutGravity(masses)
     np.testing.assert_array_equal(gravity.masses, masses)
     assert float(gravity.opening_angle) == 0.5
+    assert float(gravity.softening) == 0.0
     assert gravity.max_nodes is None
     assert gravity.max_depth is None
 
@@ -78,7 +79,9 @@ def test_it_declares_an_approximate_force_that_does_not_conserve_momentum():
     assert BarnesHutGravity.momentum_conserving is False
 
 
-@pytest.mark.parametrize("options", [{}, {"gravitational_constant": 2.5}, {"gravitational_constant": 1}])
+@pytest.mark.parametrize(
+    "options", [{}, {"gravitational_constant": 2.5}, {"gravitational_constant": 1}, {"softening": 0.1}]
+)
 def test_reference_potential_is_gravitational_potential_with_the_same_parameters(options):
     # Without options, both use their own default G, so the defaults must agree.
     q, masses = clustered(8, 0)
@@ -94,6 +97,9 @@ def test_reference_potential_is_gravitational_potential_with_the_same_parameters
         (jnp.ones(1), {}, ValueError, "masses must have shape"),
         (jnp.ones(2, dtype=jnp.int32), {}, TypeError, "masses must be floating-point"),
         (jnp.ones(2), {"gravitational_constant": jnp.ones(2)}, ValueError, "gravitational_constant must be scalar"),
+        (jnp.ones(2), {"softening": -0.1}, ValueError, "softening must be a nonnegative"),
+        (jnp.ones(2), {"softening": float("inf")}, ValueError, "softening must be a nonnegative"),
+        (jnp.ones(2), {"softening": jnp.ones(2)}, ValueError, "softening must be a nonnegative"),
         # Stricter than gravitational_potential.
         (jnp.asarray([1.0, 0.0]), {}, ValueError, "masses must be finite and strictly positive"),
         (jnp.asarray([1.0, -1.0]), {}, ValueError, "strictly positive"),
@@ -162,6 +168,34 @@ def test_zero_opening_angle_reproduces_the_reference_force(dtype, rtol):
     np.testing.assert_allclose(forces, reference, rtol=0, atol=rtol * np.max(np.abs(np.asarray(reference))))
 
 
+@pytest.mark.parametrize(("dtype", "rtol"), [(np.float32, 1e-5), (np.float64, 1e-13)])
+@pytest.mark.parametrize("softening", [1e-3, 0.05, 2.0])
+def test_zero_opening_angle_reproduces_the_softened_reference_force(softening, dtype, rtol):
+    # The clusters have a width of 0.05: the softening lengths are smaller
+    # than most separations, comparable to them, and larger than all of them.
+    with jax.enable_x64(dtype is np.float64):
+        q, masses = clustered(64, 1, dtype)
+        gravity = BarnesHutGravity(masses, opening_angle=0.0, softening=softening)
+        forces, reference = np.asarray(evaluate(gravity, q)), np.asarray(exact_forces(gravity, q))
+        unsoftened = np.asarray(exact_forces(BarnesHutGravity(masses), q))
+    assert forces.dtype == dtype
+    np.testing.assert_allclose(forces, reference, rtol=0, atol=rtol * np.max(np.abs(reference)))
+    assert np.max(np.abs(reference - unsoftened)) > 100 * rtol * np.max(np.abs(reference))
+
+
+def test_a_distant_cell_attracts_like_a_softened_point_mass():
+    # At θ = 1, the first particle sees the tight pair as one cell. The
+    # softening is as large as the distance, so it dominates the force.
+    masses = jnp.asarray([2.0, 1.0, 3.0])
+    q = jnp.asarray([[-1.0, -1.0], [0.85, 0.85], [0.95, 0.95]])
+    gravity = BarnesHutGravity(masses, opening_angle=1.0, gravitational_constant=2.5, softening=2.0)
+    separation = np.asarray([-1.0, -1.0]) - (1.0 * np.asarray([0.85, 0.85]) + 3.0 * np.asarray([0.95, 0.95])) / 4.0
+    expected = -2.5 * 2.0 * 4.0 * separation / (separation @ separation + 2.0**2) ** 1.5
+    np.testing.assert_allclose(evaluate(gravity, q)[0], expected, rtol=1e-6)
+    # The cell is indeed not opened: the pairwise sum is slightly different.
+    assert not np.allclose(exact_forces(gravity, q)[0], expected, rtol=1e-5, atol=0)
+
+
 def test_forces_keep_the_dtype_of_the_positions_with_x64_enabled():
     with jax.enable_x64(True):
         q, _ = clustered(8, 1)
@@ -195,6 +229,17 @@ def test_vmap_over_the_opening_angle():
     for forces, angle in zip(batched, opening_angles, strict=True):
         expected = evaluate(BarnesHutGravity(masses, opening_angle=angle), q)
         np.testing.assert_allclose(forces, expected, rtol=1e-5, atol=1e-5 * np.max(np.abs(np.asarray(expected))))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_vmap_over_the_softening_length(dtype):
+    with jax.enable_x64(dtype is np.float64):
+        q, masses = clustered(32, 7, dtype)
+        softenings = jnp.asarray([0.0, 0.05, 1.0], dtype=dtype)
+        batched = jax.vmap(lambda softening: BarnesHutGravity(masses, softening=softening)(q, None, None))(softenings)
+        for forces, softening in zip(batched, softenings, strict=True):
+            expected = np.asarray(evaluate(BarnesHutGravity(masses, softening=softening), q))
+            np.testing.assert_allclose(forces, expected, rtol=0, atol=1e-5 * np.max(np.abs(expected)))
 
 
 def test_forward_derivatives_pass_through_the_failure_check():
@@ -316,6 +361,14 @@ def test_a_failed_tree_raises_an_error_that_names_the_cause(options, q, message)
     # Unlike Equinox, jax.jit does not always pass the error on as a RuntimeError.
     with pytest.raises((RuntimeError, ValueError), match=message):
         jax.jit(lambda q: gravity(q, None, None))(q)
+
+
+def test_softening_does_not_separate_coincident_particles():
+    # The force between them would be zero, but the tree cannot be built (#100).
+    gravity = BarnesHutGravity(jnp.ones(4), softening=0.1)
+    assert np.all(np.isfinite(exact_forces(gravity, COINCIDENT)))
+    with pytest.raises(RuntimeError, match="maximum depth exceeded"):
+        gravity(COINCIDENT, None, None)
 
 
 def test_build_tree_returns_a_failed_tree_for_inspection():

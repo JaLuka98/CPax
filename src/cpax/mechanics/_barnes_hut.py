@@ -9,11 +9,11 @@ import jax.numpy as jnp
 from jax.core import Tracer
 from jaxtyping import Array, Float
 
-from cpax._validation import as_array, nonnegative_real, positive_integer
+from cpax._validation import positive_integer
 
 from . import _tree
 from ._force import ApproximateGradientForce, BoundPotential
-from ._gravity import _checked_gravity_parameters, gravitational_potential
+from ._gravity import _checked_gravity_parameters, _nonnegative_scalar, gravitational_potential
 from ._mass import _validate_mass
 from ._tree import SpatialTree, TreeStatus
 
@@ -24,7 +24,7 @@ class BarnesHutGravity(ApproximateGradientForce):
     Every evaluation builds a quadtree of the particles and replaces distant
     groups of particles by their total mass at their centre of mass (Barnes &
     Hut 1986). The positions have shape ``(N, 2)``, and the forces their shape
-    and dtype. Like the reference potential, the force is unsoftened.
+    and dtype.
 
     The algorithm needs O(N log N) operations instead of O(N^2). This version
     puts correctness first: it inserts the particles one by one, and the time
@@ -45,6 +45,10 @@ class BarnesHutGravity(ApproximateGradientForce):
         to ``vmap`` over several values.
     ``gravitational_constant``
         The same default as in :func:`gravitational_potential`.
+    ``softening``
+        Plummer softening length as in :func:`gravitational_potential`, and 0
+        by default. It may be traced, like ``θ``. Softening does not help the
+        tree to separate coincident particles.
     ``max_nodes``, ``max_depth``
         Static limits of the tree. By default, ``max_depth`` follows from the
         dtype of the positions: the smallest cells are as small as the
@@ -59,8 +63,8 @@ class BarnesHutGravity(ApproximateGradientForce):
     the requirement at ``q`` only. :meth:`worst_case_max_nodes` is enough for
     all positions, at the price of a slower tree construction.
 
-    Values are checked when they are concrete; traced masses and opening
-    angles are not checked.
+    Values are checked when they are concrete; traced masses, opening angles
+    and softening lengths are not checked.
 
     A tree that cannot be built raises an error that names the cause, also
     under ``jit``: too few nodes, or particles that coincide or are too close
@@ -82,6 +86,7 @@ class BarnesHutGravity(ApproximateGradientForce):
     masses: Float[Array, " particle"]
     gravitational_constant: Float[Array, ""]
     opening_angle: Float[Array, ""]
+    softening: Float[Array, ""]
     # None selects the default, which depends on the positions (see build_tree).
     max_nodes: int | None = eqx.field(static=True)
     max_depth: int | None = eqx.field(static=True)
@@ -94,37 +99,38 @@ class BarnesHutGravity(ApproximateGradientForce):
         *,
         opening_angle: float | Float[Array, ""] = 0.5,
         gravitational_constant: float | Float[Array, ""] = 4.0 * jnp.pi**2,
+        softening: float | Float[Array, ""] = 0.0,
         max_nodes: int | None = None,
         max_depth: int | None = None,
     ) -> None:
-        masses, constant = _checked_gravity_parameters(masses, gravitational_constant)
+        masses, constant, softening = _checked_gravity_parameters(masses, gravitational_constant, softening)
         # Stricter than gravitational_potential(): a cell needs a positive
         # mass to have a centre of mass.
         _validate_mass(masses, "masses")
 
-        nonnegative_real("opening_angle", opening_angle)
+        angle = _nonnegative_scalar("opening_angle", opening_angle)
         # The opening criterion keeps a particle out of its own cells only for
         # θ < √2 (see tree_forces), and the approximation is poor well before.
-        if not isinstance(opening_angle, Tracer) and float(opening_angle) > 1:
+        if not isinstance(angle, Tracer) and float(angle) > 1:
             raise ValueError("opening_angle must not exceed 1.")
-        angle = as_array(opening_angle, "opening_angle must be a real scalar.", float_scalars=True)
-        # The shape is static, so it is checked for traced values as well.
-        if angle.shape != ():
-            raise ValueError("opening_angle must be scalar.")
 
         object.__setattr__(self, "masses", masses)
         object.__setattr__(self, "gravitational_constant", constant)
         object.__setattr__(self, "opening_angle", angle)
+        object.__setattr__(self, "softening", softening)
         object.__setattr__(self, "max_nodes", None if max_nodes is None else positive_integer("max_nodes", max_nodes))
         object.__setattr__(self, "max_depth", None if max_depth is None else positive_integer("max_depth", max_depth))
 
     def reference_potential(self) -> Callable[[jax.Array], jax.Array]:
         """Return the exact model that this calculation approximates.
 
-        It is :func:`gravitational_potential` with the same masses and
-        gravitational constant, for the ``potential`` of a `NewtonianSystem`.
+        It is :func:`gravitational_potential` with the same masses,
+        gravitational constant and softening length, for the ``potential`` of
+        a `NewtonianSystem`.
         """
-        return gravitational_potential(self.masses, gravitational_constant=self.gravitational_constant)
+        return gravitational_potential(
+            self.masses, gravitational_constant=self.gravitational_constant, softening=self.softening
+        )
 
     @staticmethod
     def worst_case_max_nodes(num_particles: int, max_depth: int | None = None) -> int:
@@ -174,7 +180,8 @@ class BarnesHutGravity(ApproximateGradientForce):
         """Return the approximate gravitational force on every particle at ``q``.
 
         ``potential`` and ``params`` are not used: the force follows from the
-        masses and the gravitational constant of this calculation.
+        masses, the gravitational constant and the softening length of this
+        calculation.
         """
         del potential, params
         tree = self.build_tree(q)
@@ -184,6 +191,7 @@ class BarnesHutGravity(ApproximateGradientForce):
             self.masses,
             opening_angle=self.opening_angle,
             gravitational_constant=self.gravitational_constant,
+            softening=self.softening,
         )
         return _report_failure(tree, forces)
 
@@ -242,8 +250,8 @@ def _failure_messages(num_particles: int, max_nodes: int, max_depth: int) -> lis
         ),
         TreeStatus.MAX_DEPTH_EXCEEDED: (
             f"maximum depth exceeded: two particles still share a cell at max_depth={max_depth}. "
-            "They coincide or are too close to be separated. Unsoftened gravity is singular for coincident "
-            "particles; if they are distinct, increase max_depth or use float64 positions."
+            "They coincide or are too close to be separated, which softening does not change. "
+            "If they are distinct, increase max_depth or use float64 positions."
         ),
         TreeStatus.INVALID_ROOT: (
             "the positions are too large for their floating-point dtype: the root square that contains them overflows."
