@@ -77,6 +77,19 @@ def _measure(function: Any, q: jax.Array, *, trials: int, repetitions: int) -> d
     }
 
 
+def environment() -> dict[str, Any]:
+    """Describe the software and devices that a report was measured with."""
+    return {
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "jax_version": jax.__version__,
+        "jaxlib_version": jax.lib.__version__,
+        "jax_enable_x64": bool(jax.config.jax_enable_x64),
+        "devices": [str(device) for device in jax.devices()],
+        "backend": jax.default_backend(),
+    }
+
+
 def _speedup(ad_time: float, analytical_time: float) -> float:
     """Return analytical performance relative to AD; >1 favours analytical."""
     return ad_time / analytical_time
@@ -277,13 +290,7 @@ def main() -> None:
     cases = [harmonic(dtype=dtype), coupled_quartic(size=max(8, args.sizes[0]), dtype=dtype)]
     cases += [gravity(size=n, dtype=dtype) for n in args.sizes]
     report: dict[str, Any] = {
-        "python": sys.version.split()[0],
-        "platform": platform.platform(),
-        "jax_version": jax.__version__,
-        "jaxlib_version": jax.lib.__version__,
-        "jax_enable_x64": bool(jax.config.jax_enable_x64),
-        "devices": [str(device) for device in jax.devices()],
-        "backend": jax.default_backend(),
+        **environment(),
         "speedup_definition": (
             "analytical_speedup_factor_vs_ad = AD runtime / analytical runtime; >1 favours analytical"
         ),
