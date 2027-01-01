@@ -374,11 +374,14 @@ softening, so the model and its approximation cannot disagree. The
 :doc:`../examples/barnes_hut_cluster` example simulates a star cluster.
 
 **When to use it.** This version is a correct and tested reference
-implementation, not a fast one. It inserts the particles one by one, and the
-time to build the tree grows faster than ``O(N log N)``. On a CPU, direct
-summation was still several times faster for up to 8192 particles, the
-largest number we compared. The advantage of the tree is its memory, which
-grows only in proportion to ``N``.
+implementation, not a fast one. On a CPU, direct summation was more than ten
+times faster for 1024 particles and about three times faster for 16384, the
+largest number we compared. Almost all of that time goes into building the
+tree, because the particles are inserted one by one. The advantage today is
+memory: about 20 MB instead of 1 GB for 16384 particles, because
+``gravitational_potential`` stores all pairs. The scripts and the full results
+are in the `benchmarks directory
+<https://github.com/JaLuka98/CPax/tree/main/benchmarks>`_ of the repository.
 
 Accuracy and the opening angle
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -419,6 +422,10 @@ softening, distributed uniformly, as a Gaussian, or in four clusters:
    * - 1
      - 2.9 to 3.8 %
      - 32 to 39 %
+
+The errors depend only weakly on the number of particles. For 16384 particles
+and the default angle, the median was about 1 %, and 99 % of the particles were
+below 10 %.
 
 To choose an angle for your own system, compare it with the exact limit. The
 opening angle is an array field, so ``jax.vmap`` evaluates several values at
