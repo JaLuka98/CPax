@@ -9,6 +9,7 @@ import numpy as np
 
 import cpax
 from cpax.mechanics import NewtonianSystem, PhaseSpaceState, gravitational_potential
+from cpax.results import SolutionStatus
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -104,5 +105,31 @@ def test_import_all_simple_and_mechanics_examples():
         "forced_duffing_oscillator.py",
         "forced_damped_pendulum.py",
         "lorenz_lyapunov.py",
+        "barnes_hut_cluster.py",
     ):
         assert callable(runpy.run_path(str(ROOT / "examples" / filename))["main"])
+
+
+def test_barnes_hut_cluster_example_on_a_small_cluster(tmp_path):
+    example = runpy.run_path(str(ROOT / "examples" / "barnes_hut_cluster.py"))
+    masses, initial = example["initial_cluster"](num_stars=32)
+    system = example["make_system"](masses, 0.0)
+    np.testing.assert_allclose(jnp.sum(initial.p, axis=0), 0.0, atol=1e-6)
+    virial = -float(jnp.sum(initial.q * system.force(initial.q)))
+    np.testing.assert_allclose(2.0 * system.kinetic_energy(initial), virial, rtol=0.15)
+
+    errors = {}
+    for opening_angle in (0.0, 1.0):
+        states, energies, status = example["simulate"](
+            masses, initial, jnp.asarray(opening_angle), end_time=1.0, num_steps=250, samples=11
+        )
+        assert int(status) == SolutionStatus.SUCCESS
+        assert states.q.shape == (11, 32, 2)
+        errors[opening_angle] = example["largest_energy_error"](energies)
+    # The time steps are small enough for the force error to dominate at 1.
+    assert errors[0.0] < 1e-3
+    assert 2 * errors[0.0] < errors[1.0] < 0.05
+
+    output = tmp_path / "cluster.png"
+    example["plot"](masses, states, errors, output)
+    assert output.stat().st_size > 0
