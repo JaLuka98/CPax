@@ -131,7 +131,7 @@ def _empty_tree(
 
 
 # _child_slot() and _child_geometry() are the only code that encodes the child
-# ordering (#99, decision 8); _insert_particle() uses both.
+# ordering (#99, decision 8); the insertion below uses both.
 
 
 def _child_slot(
@@ -171,19 +171,42 @@ def _child_geometry(
     return child_center, child_half_width
 
 
-class _InsertionState(NamedTuple):
-    """Loop state of :func:`_insert_particle`.
+class _SubdivisionState(NamedTuple):
+    """Loop state of the subdivisions in :func:`_insert_particle`.
 
     A NamedTuple is a JAX PyTree without extra registration, unlike a plain
     dataclass, so it can be the carry of ``lax.while_loop`` directly.
     """
 
     tree: SpatialTree
-    # The node the particle has reached and its depth (the root has depth 0).
-    node: Integer[Array, ""]
+    # The leaf the particle has reached and its depth (the root has depth 0).
+    leaf: Integer[Array, ""]
     depth: Integer[Array, ""]
-    # Whether the particle has been stored in a leaf.
-    done: Bool[Array, ""]
+
+
+def _find_leaf(
+    tree: SpatialTree,
+    position: Float[Array, " 2"],
+) -> tuple[Integer[Array, ""], Integer[Array, ""]]:
+    """Return the leaf of ``tree`` whose cell contains ``position``, and its depth.
+
+    The tree is only read, so it is closed over and not part of the loop
+    state. XLA would otherwise copy whole node arrays at every level.
+    """
+
+    def is_internal(state: tuple[Integer[Array, ""], Integer[Array, ""]]) -> Bool[Array, ""]:
+        node, _ = state
+        return jnp.any(tree.children[node] != -1)
+
+    def descend(
+        state: tuple[Integer[Array, ""], Integer[Array, ""]],
+    ) -> tuple[Integer[Array, ""], Integer[Array, ""]]:
+        node, depth = state
+        slot = _child_slot(position, tree.center[node])
+        return tree.children[node, slot], depth + 1
+
+    root = jnp.array(0, dtype=jnp.int32)
+    return jax.lax.while_loop(is_internal, descend, (root, jnp.array(0, dtype=jnp.int32)))
 
 
 def _insert_particle(
@@ -192,6 +215,9 @@ def _insert_particle(
     particle: Integer[Array, ""] | int,
 ) -> SpatialTree:
     """Insert one particle into ``tree``, subdividing occupied leaves.
+
+    The search for the particle's leaf only reads the tree. An occupied leaf
+    is then subdivided until the two particles lie in different leaves.
 
     The root has depth 0, and ``tree.max_depth`` is the depth of the deepest
     node that may be created. If the particle cannot be placed within that
@@ -207,112 +233,83 @@ def _insert_particle(
     # All node and particle indices are int32, like the index arrays of the
     # tree; with x64 enabled, the fori_loop counter would be int64.
     particle = jnp.asarray(particle, dtype=jnp.int32)
-    # The particle and its position do not change during the loop, so they
+    # The particle and its position do not change during the loops, so they
     # are closed over instead of being carried in the loop state.
     position = positions[particle]
+    max_nodes = tree.children.shape[0]
     max_depth = tree.max_depth
 
-    initial_state = _InsertionState(
-        tree=tree,
-        node=jnp.array(0, dtype=jnp.int32),
-        depth=jnp.array(0, dtype=jnp.int32),
-        done=jnp.array(False),
+    def must_and_can_subdivide(state: _SubdivisionState) -> Bool[Array, ""]:
+        # A subdivision creates four children one level deeper, so check both
+        # limits before writing anything. JAX does not raise on out-of-bounds
+        # indices: an unchecked subdivision beyond max_nodes would drop its
+        # writes and lose particles without an error.
+        tree = state.tree
+        is_occupied = tree.particle_index[state.leaf] != -1
+        can_subdivide = (state.depth < max_depth) & (tree.num_nodes + 4 <= max_nodes)
+        return ~tree.failed & is_occupied & can_subdivide
+
+    def subdivide(state: _SubdivisionState) -> _SubdivisionState:
+        tree, leaf = state.tree, state.leaf
+
+        # The four children are appended in slot order: the child in slot s is
+        # node first_child + s. An explicit int32 dtype, because with x64
+        # enabled jnp.arange gives int64, and the dtypes of a loop state must
+        # not change.
+        first_child = tree.num_nodes
+        new_child_indices = first_child + jnp.arange(4, dtype=jnp.int32)
+
+        parent_center = tree.center[leaf]
+        existing_particle = tree.particle_index[leaf]
+        existing_slot = _child_slot(positions[existing_particle], parent_center)
+        particle_slot = _child_slot(position, parent_center)
+
+        # _child_geometry() for each of the four slots. The slots are static,
+        # so a Python loop is enough.
+        geometries = [_child_geometry(parent_center, tree.half_width[leaf], slot) for slot in range(4)]
+        child_centers = jnp.stack([center for center, _ in geometries])
+        child_half_widths = jnp.stack([half_width for _, half_width in geometries])
+
+        new_tree = dataclasses.replace(
+            tree,
+            # The parent now points to its four children.
+            children=tree.children.at[leaf].set(new_child_indices),
+            # The existing particle moves from the parent into its child.
+            particle_index=(
+                tree.particle_index.at[leaf].set(-1).at[new_child_indices[existing_slot]].set(existing_particle)
+            ),
+            center=tree.center.at[new_child_indices].set(child_centers),
+            half_width=tree.half_width.at[new_child_indices].set(child_half_widths),
+            num_nodes=tree.num_nodes + 4,
+        )
+
+        # Continue with the particle in its child. That leaf is empty, or
+        # occupied again if the existing particle went into the same slot.
+        return _SubdivisionState(tree=new_tree, leaf=new_child_indices[particle_slot], depth=state.depth + 1)
+
+    leaf, depth = _find_leaf(tree, position)
+    tree, leaf, depth = jax.lax.while_loop(
+        must_and_can_subdivide, subdivide, _SubdivisionState(tree=tree, leaf=leaf, depth=depth)
     )
 
-    def condition(state: _InsertionState) -> Bool[Array, ""]:
-        # Run until the particle is placed or construction has failed. The
-        # depth limit is checked before each subdivision (see handle_leaf):
-        # ending the loop at max_depth would drop the particle silently.
-        return ~state.done & ~state.tree.failed
+    # The loop ends at an empty leaf, at a limit, or at once if the tree had
+    # already failed. Only an empty leaf of an intact tree takes the particle;
+    # otherwise the leaf keeps its entry.
+    leaf_particle = tree.particle_index[leaf]
+    is_empty = leaf_particle == -1
+    particle_index = tree.particle_index.at[leaf].set(jnp.where(is_empty & ~tree.failed, particle, leaf_particle))
 
-    def body(state: _InsertionState) -> _InsertionState:
-        is_internal = jnp.any(state.tree.children[state.node] != -1)
+    # A leaf that is still occupied means that a limit was reached. At
+    # max_depth, more nodes would not help, so the depth failure takes
+    # precedence when both limits are reached.
+    limit_status = jnp.where(
+        depth >= max_depth,
+        int(TreeStatus.MAX_DEPTH_EXCEEDED),
+        int(TreeStatus.NODE_CAPACITY_EXCEEDED),
+    ).astype(jnp.int32)
+    status = jnp.where(is_empty | tree.failed, tree.status, limit_status)
 
-        def descend(state: _InsertionState) -> _InsertionState:
-            tree = state.tree
-            slot = _child_slot(position, tree.center[state.node])
-
-            return state._replace(node=tree.children[state.node, slot], depth=state.depth + 1)
-
-        def handle_leaf(state: _InsertionState) -> _InsertionState:
-            is_empty = state.tree.particle_index[state.node] == -1
-
-            def insert_here(state: _InsertionState) -> _InsertionState:
-                tree = state.tree
-                new_particle_index = tree.particle_index.at[state.node].set(particle)
-
-                return state._replace(
-                    tree=dataclasses.replace(tree, particle_index=new_particle_index), done=jnp.array(True)
-                )
-
-            def subdivide(state: _InsertionState) -> _InsertionState:
-                tree, node = state.tree, state.node
-
-                # The four children are appended in slot order: the child in
-                # slot s is node first_child + s. An explicit int32 dtype,
-                # because with x64 enabled jnp.arange gives int64, and
-                # lax.cond rejects branches whose outputs differ in dtype.
-                first_child = tree.num_nodes
-                new_child_indices = first_child + jnp.arange(4, dtype=jnp.int32)
-
-                parent_center = tree.center[node]
-                existing_particle = tree.particle_index[node]
-                existing_slot = _child_slot(positions[existing_particle], parent_center)
-                particle_slot = _child_slot(position, parent_center)
-
-                # _child_geometry() for each of the four slots. The slots are
-                # static, so a Python loop is enough.
-                geometries = [_child_geometry(parent_center, tree.half_width[node], slot) for slot in range(4)]
-                child_centers = jnp.stack([center for center, _ in geometries])
-                child_half_widths = jnp.stack([half_width for _, half_width in geometries])
-
-                new_tree = dataclasses.replace(
-                    tree,
-                    # The parent now points to its four children.
-                    children=tree.children.at[node].set(new_child_indices),
-                    # The existing particle moves from the parent into its child.
-                    particle_index=(
-                        tree.particle_index.at[node]
-                        .set(-1)
-                        .at[new_child_indices[existing_slot]]
-                        .set(existing_particle)
-                    ),
-                    center=tree.center.at[new_child_indices].set(child_centers),
-                    half_width=tree.half_width.at[new_child_indices].set(child_half_widths),
-                    num_nodes=tree.num_nodes + 4,
-                )
-
-                # Continue with the particle in its child. The next iteration
-                # stores it there, or subdivides again if the existing
-                # particle went into the same slot.
-                return state._replace(tree=new_tree, node=new_child_indices[particle_slot], depth=state.depth + 1)
-
-            def fail(state: _InsertionState) -> _InsertionState:
-                # At max_depth, more nodes would not help, so the depth
-                # failure takes precedence when both limits are reached.
-                status = jnp.where(
-                    state.depth >= max_depth,
-                    int(TreeStatus.MAX_DEPTH_EXCEEDED),
-                    int(TreeStatus.NODE_CAPACITY_EXCEEDED),
-                ).astype(jnp.int32)
-
-                return state._replace(tree=dataclasses.replace(state.tree, status=status))
-
-            # A subdivision creates four children one level deeper, so check
-            # both limits before writing anything. JAX does not raise on
-            # out-of-bounds indices: an unchecked subdivision beyond max_nodes
-            # would drop its writes and lose particles without an error.
-            max_nodes = state.tree.children.shape[0]
-            can_subdivide = (state.depth < max_depth) & (state.tree.num_nodes + 4 <= max_nodes)
-
-            def subdivide_or_fail(state: _InsertionState) -> _InsertionState:
-                return jax.lax.cond(can_subdivide, subdivide, fail, state)
-
-            return jax.lax.cond(is_empty, insert_here, subdivide_or_fail, state)
-
-        return jax.lax.cond(is_internal, descend, handle_leaf, state)
-
-    return jax.lax.while_loop(condition, body, initial_state).tree
+    return dataclasses.replace(tree, particle_index=particle_index, status=status)
 
 
 def _compute_moments(

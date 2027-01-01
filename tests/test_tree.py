@@ -561,6 +561,16 @@ def test_one_level_too_few_reports_the_depth_failure():
     assert assert_in_bounds(tree) == {0}
 
 
+def test_depth_limit_counts_the_levels_above_an_existing_leaf():
+    # The first two particles subdivide the root, so the third one starts at
+    # an occupied leaf at depth 1 instead of at the root.
+    positions = [[-0.5, -0.5], *CLOSE_PAIR]
+    assert_valid_tree(build(positions, max_depth=CLOSE_PAIR_DEPTH), positions)
+    tree = build(positions, max_depth=CLOSE_PAIR_DEPTH - 1)
+    assert int(tree.status) == TreeStatus.MAX_DEPTH_EXCEEDED
+    assert assert_in_bounds(tree) == {0, 1}
+
+
 def test_exactly_enough_nodes_are_allowed():
     # max_nodes counts every node, including the root.
     assert_valid_tree(build(CLOSE_PAIR, max_nodes=CLOSE_PAIR_NODES), CLOSE_PAIR)
@@ -604,6 +614,18 @@ def test_construction_stops_at_the_first_failure():
     assert int(tree.status) == TreeStatus.MAX_DEPTH_EXCEEDED
     # The third particle is not inserted after the failure.
     assert assert_in_bounds(tree) == {0}
+
+
+@pytest.mark.parametrize("max_nodes", [13, 64])
+def test_occupied_leaf_after_a_failure_changes_neither_tree_nor_status(max_nodes):
+    # The coincident pair fails at max_depth with 13 nodes. The last particle
+    # then reaches the leaf of the first one: it must not subdivide that leaf
+    # (64 nodes) or report the capacity instead (13 nodes).
+    positions = [[-0.5, 0.5], *COINCIDENT_PAIR, [-0.4, 0.6]]
+    tree = build(positions, max_depth=3, max_nodes=max_nodes)
+    assert int(tree.status) == TreeStatus.MAX_DEPTH_EXCEEDED
+    assert int(tree.num_nodes) == 13
+    assert assert_in_bounds(tree) == {0, 1}
 
 
 # Input validation (#99, decision 10)
@@ -747,6 +769,40 @@ def test_build_tree_under_vmap_matches_individual_builds():
     for k, positions in enumerate(configurations):
         single = build_one(jnp.asarray(positions), jnp.asarray(masses[k]))
         jax.tree.map(lambda batched, one, k=k: np.testing.assert_array_equal(batched[k], one), trees, single)
+
+
+def equations(jaxpr):
+    """Yield every equation of ``jaxpr``, including those inside loops and branches."""
+    for equation in jaxpr.eqns:
+        yield equation
+        for parameter in equation.params.values():
+            # lax.cond stores its branches as a tuple, the loops a single closed jaxpr.
+            for value in parameter if isinstance(parameter, tuple) else (parameter,):
+                inner = getattr(value, "jaxpr", value)
+                if hasattr(inner, "eqns"):
+                    yield from equations(inner)
+
+
+def test_search_for_a_leaf_does_not_carry_the_node_arrays():
+    # An array that is only read must not be loop state or pass through a
+    # lax.cond: XLA copied whole node arrays at each level of the search then.
+    # This changes the speed but not the tree, so the test inspects the program.
+    max_nodes = 97
+
+    def build_one(positions, masses):
+        return build_tree(positions, masses, jnp.zeros(2), 1.0, max_nodes=max_nodes, max_depth=6)
+
+    jaxpr = jax.make_jaxpr(build_one)(jnp.zeros((3, 2)), jnp.ones(3)).jaxpr
+    returns_node_arrays = {"cond": [], "while": []}
+    for equation in equations(jaxpr):
+        if equation.primitive.name in returns_node_arrays:
+            shapes = [variable.aval.shape for variable in equation.outvars]
+            returns_node_arrays[equation.primitive.name].append(any(max_nodes in shape for shape in shapes))
+
+    assert not any(returns_node_arrays["cond"])
+    # The search is the only loop without node arrays; the subdivisions and
+    # the moments write to them.
+    assert returns_node_arrays["while"].count(False) == 1
 
 
 def test_tree_geometry_has_the_dtype_of_the_positions():
