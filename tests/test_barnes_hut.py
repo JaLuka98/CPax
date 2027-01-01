@@ -207,6 +207,13 @@ def test_forward_derivatives_pass_through_the_failure_check():
     np.testing.assert_allclose(derivative, reference, rtol=0, atol=1e-10 * np.max(np.abs(np.asarray(reference))))
 
 
+def test_reverse_mode_derivatives_raise_an_error():
+    # JAX cannot differentiate lax.while_loop in reverse mode (#99, decision 13).
+    gravity = BarnesHutGravity(jnp.ones(4))
+    with pytest.raises(ValueError, match="Reverse-mode differentiation does not work"):
+        jax.grad(lambda q: jnp.sum(gravity(q, None, None) ** 2))(SEPARATE)
+
+
 # Default limits of the tree
 
 

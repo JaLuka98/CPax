@@ -74,7 +74,8 @@ class BarnesHutGravity(ApproximateGradientForce):
     The forces violate Newton's third law for ``θ > 0``, so the total momentum
     is not conserved exactly. Derivatives of the forces are those of the
     approximation and need forward mode (``jax.jvp``, ``jax.jacfwd``): the tree
-    is built and traversed in while loops.
+    is built and traversed in while loops. ``cpax.solve`` supports reverse mode
+    only, so a complete simulation cannot be differentiated with this force.
     """
 
     # The jaxtyping annotations document shapes; they are not checked at runtime.
