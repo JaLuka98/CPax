@@ -219,7 +219,7 @@ def test_build_tree_returns_the_tree_of_the_force_evaluation():
     tree = eqx.filter_jit(gravity.build_tree)(q)
     assert int(tree.status) == TreeStatus.SUCCESS
     forces = eqx.filter_jit(tree_forces)(tree, q, masses, opening_angle=0.7, gravitational_constant=2.5)
-    np.testing.assert_allclose(evaluate(gravity, q), forces, rtol=1e-6)
+    np.testing.assert_allclose(evaluate(gravity, q), forces, rtol=0, atol=1e-6 * np.max(np.abs(np.asarray(forces))))
 
 
 def test_vmap_over_the_opening_angle():

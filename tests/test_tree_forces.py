@@ -72,6 +72,17 @@ def assert_exact(forces, positions, masses, *, rtol):
     np.testing.assert_array_less(error, rtol * pairwise_force_scale(positions, masses))
 
 
+def assert_same_forces(forces, expected, positions, masses):
+    """Check that two float32 evaluations of the same tree forces agree up to round-off.
+
+    Programs that are compiled differently, for example with ``vmap``, may
+    round differently, and how much depends on the processor. A tolerance
+    relative to the force itself is too strict where the pairwise forces on a
+    particle nearly cancel.
+    """
+    np.testing.assert_array_less(force_error(forces, expected), 1e-6 * pairwise_force_scale(positions, masses))
+
+
 # The exact limit and its round-off
 
 # Round-off of the force relative to the pairwise force scale: about 80 eps in
@@ -248,9 +259,8 @@ def test_tree_forces_under_jit_match_eager():
             tree, positions, masses, opening_angle=opening_angle, gravitational_constant=GRAVITATIONAL_CONSTANT
         )
 
-    np.testing.assert_allclose(
-        jax.jit(forces)(tree, positions, masses, 0.5), forces(tree, positions, masses, 0.5), rtol=1e-6, atol=1e-6
-    )
+    jitted = jax.jit(forces)(tree, positions, masses, 0.5)
+    assert_same_forces(jitted, forces(tree, positions, masses, 0.5), positions, masses)
 
 
 def test_vmap_over_the_opening_angle_matches_individual_evaluations():
@@ -260,7 +270,7 @@ def test_vmap_over_the_opening_angle_matches_individual_evaluations():
 
     batched = jax.vmap(lambda opening_angle: barnes_hut(positions, masses, opening_angle)[0])(opening_angles)
     for k, opening_angle in enumerate(opening_angles):
-        np.testing.assert_allclose(batched[k], barnes_hut(positions, masses, opening_angle)[0], rtol=1e-6, atol=1e-6)
+        assert_same_forces(batched[k], barnes_hut(positions, masses, opening_angle)[0], positions, masses)
 
 
 def test_vmap_over_configurations_matches_individual_evaluations():
@@ -270,7 +280,7 @@ def test_vmap_over_configurations_matches_individual_evaluations():
 
     batched = jax.vmap(lambda positions, masses: barnes_hut(positions, masses, 0.5)[0])(positions, masses)
     for k in range(len(configurations)):
-        np.testing.assert_allclose(batched[k], barnes_hut(positions[k], masses[k], 0.5)[0], rtol=1e-6, atol=1e-6)
+        assert_same_forces(batched[k], barnes_hut(positions[k], masses[k], 0.5)[0], positions[k], masses[k])
 
 
 def test_forward_derivative_in_the_exact_limit_matches_the_exact_force():
