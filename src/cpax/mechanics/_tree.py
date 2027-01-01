@@ -488,6 +488,7 @@ def tree_forces(
     *,
     opening_angle: Float[Array, ""] | float,
     gravitational_constant: Float[Array, ""] | float,
+    softening: Float[Array, ""] | float = 0.0,
 ) -> Float[Array, "particle 2"]:
     """Return the Barnes-Hut approximation of the gravitational force on every particle.
 
@@ -507,7 +508,12 @@ def tree_forces(
     ``θ d > s + θ δ``, that is ``d > s / θ + δ`` without a division. At
     ``θ = 0`` no cell passes, so the forces are the exact pairwise sum. For
     ``θ < √2``, no cell that contains the target passes, so no particle
-    attracts itself. ``BarnesHutGravity`` checks the masses and ``θ``.
+    attracts itself. ``BarnesHutGravity`` checks the masses, ``θ`` and the
+    softening length.
+
+    Particles and accepted cells attract with the Plummer-softened force of
+    :func:`gravitational_potential`. Softening changes only the strength of
+    the force: the opening criterion uses the true distance.
 
     The forces have the shape and floating dtype of ``positions``. The
     traversal is a while loop, so only forward-mode derivatives work.
@@ -519,6 +525,7 @@ def tree_forces(
     masses = jnp.asarray(masses, dtype=dtype)
     opening_angle = jnp.asarray(opening_angle, dtype=dtype)
     gravitational_constant = jnp.asarray(gravitational_constant, dtype=dtype)
+    squared_softening = jnp.asarray(softening, dtype=dtype) ** 2
 
     # The stack holds the cells still to be opened. Opening a cell at depth k
     # leaves at most three of its siblings on the stack at each depth from 1
@@ -569,8 +576,8 @@ def tree_forces(
 
             # The target's own leaf is at distance 0. The inner where() keeps
             # it out of the division, and its derivatives finite.
-            safe_squared_distance = jnp.where(interact, squared_distance, 1)
-            weight = jnp.where(interact, mass / (safe_squared_distance * jnp.sqrt(safe_squared_distance)), 0)
+            softened = jnp.where(interact, squared_distance + squared_softening, 1)
+            weight = jnp.where(interact, mass / (softened * jnp.sqrt(softened)), 0)
             field = state.field + jnp.sum(weight[:, None] * separation, axis=0)
 
             # The pushed children go to consecutive entries in slot order;
