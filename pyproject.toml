@@ -27,7 +27,7 @@ dependencies = [
   "jaxtyping>=0.3",
   "numpy>=2.0",
   "matplotlib>=3.7",
-  "pillow>=13.0.0",
+  "pillow>=13.1.0",
 ]
 
 [dependency-groups]
