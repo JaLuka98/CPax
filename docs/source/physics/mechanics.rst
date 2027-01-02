@@ -371,13 +371,25 @@ of three-dimensional space. Every force evaluation does the following:
 Only the masses are required. ``reference_potential()`` returns
 ``gravitational_potential`` with the same masses, gravitational constant and
 softening, so the model and its approximation cannot disagree. The
-:doc:`../examples/barnes_hut_cluster` example simulates a star cluster.
+gravitational constant is ``4*pi**2`` by default, as in
+``gravitational_potential``. The :doc:`../examples/barnes_hut_cluster` example
+simulates a star cluster.
+
+.. warning::
+
+   ``BarnesHutGravity`` calculates the mutual gravity of its ``masses`` and
+   nothing else. It ignores every further term in the system's ``potential``,
+   for example an external field. Such a term changes ``system.energy(state)``
+   but not the motion, and CPax does not report the mismatch. The same holds for
+   a potential with other masses, another gravitational constant or another
+   softening length. Pass ``reference_potential()`` as the potential, and see
+   :ref:`barnes-hut-external-fields` for further forces.
 
 **When to use it.** Barnes--Hut pays off for about ten thousand particles or
 more. We compared it with direct summation on a CPU, in single precision and
 with the default opening angle. For 1024 particles, direct summation was
-several times faster. For 4096 particles, the faster method depended on the
-version of JAX. For 16384 particles, Barnes--Hut was four to eight times faster.
+several times faster. For 4096 particles, both took about the same time. For
+16384 particles, Barnes--Hut was four to eight times faster.
 It also needs much less memory, about 20 MB instead of 1 GB for 16384 particles,
 because ``gravitational_potential`` stores all pairs. Most of the time goes into
 the walk through the tree, and building the tree takes about a tenth. The
@@ -401,32 +413,35 @@ large errors for cells whose mass is concentrated near an edge
 
 Smaller angles are more accurate and slower. At ``θ = 0``, every cell is
 opened, and the result is the exact pairwise sum up to round-off. The table
-shows the relative force error for 512 particles in single precision without
-softening, distributed uniformly, as a Gaussian, or in four clusters:
+shows the relative force error for 512 equal masses in single precision without
+softening. It covers 60 random samples: 20 each of a uniform distribution, a
+Gaussian and four clusters. The first number is typical (the median of the
+samples), and the range in brackets contains all samples:
 
 .. list-table::
    :header-rows: 1
    :widths: 30 35 35
 
    * - ``opening_angle``
-     - Median error
+     - Median error of the particles
      - 99 % of the particles are below
    * - 0.25
-     - 0.1 %
-     - 1 %
+     - 0.1 % (0.06 to 0.2 %)
+     - 1 % (0.6 to 2 %)
    * - 0.5 (default)
-     - 0.5 to 0.8 %
-     - 5 to 8 %
+     - 0.7 % (0.5 to 0.9 %)
+     - 7 % (4 to 19 %)
    * - 0.75
-     - 1.4 to 2.1 %
-     - 15 to 24 %
+     - 1.9 % (1.4 to 2.3 %)
+     - 18 % (11 to 37 %)
    * - 1
-     - 2.9 to 3.8 %
-     - 32 to 39 %
+     - 3.7 % (2.7 to 4.4 %)
+     - 37 % (21 to 71 %)
 
-The errors depend only weakly on the number of particles. For 16384 particles
-and the default angle, the median was about 1 %, and 99 % of the particles were
-below 10 %.
+The largest relative errors belong to particles on which the forces of the
+others nearly cancel. The errors depend only weakly on the number of particles.
+For 16384 particles and the default angle, the median was about 1 %, and 99 % of
+the particles were below about 10 %.
 
 To choose an angle for your own system, compare it with the exact limit. The
 opening angle is an array field, so ``jax.vmap`` evaluates several values at
@@ -447,6 +462,39 @@ once:
 ``BarnesHutGravity(masses, softening=...)`` softens the force as described
 above, for single particles and for whole cells. The opening criterion does not
 depend on the softening.
+
+.. _barnes-hut-external-fields:
+
+External fields
+~~~~~~~~~~~~~~~
+
+To add a further force, such as the field of a fixed halo, write a small force
+calculation that adds it to the one of the tree. The potential needs the same
+term, so that the energy matches the motion:
+
+.. code-block:: python
+
+   from cpax.mechanics import ApproximateGradientForce
+
+   def halo_potential(q):
+       return 0.5 * jnp.sum(masses[:, None] * q**2)
+
+   class GravityInHalo(ApproximateGradientForce):
+       gravity: BarnesHutGravity
+       momentum_conserving = False
+
+       def __call__(self, q, potential, params):
+           return self.gravity(q, potential, params) - jax.grad(halo_potential)(q)
+
+   self_gravity = gravity.reference_potential()
+   system_in_halo = NewtonianSystem(
+       potential=lambda q: self_gravity(q) + halo_potential(q),
+       mass=masses,
+       force_calculation=GravityInHalo(gravity),
+   )
+
+To check such a calculation, set the opening angle to 0. ``system.force(q)``
+must then agree with ``-jax.grad`` of the potential up to round-off.
 
 Conservation laws and solvers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -478,7 +526,8 @@ The number of nodes changes as the particles move, so the initial positions do
 not tell you how many a simulation will need. If the default is not enough,
 ``worst_case_max_nodes`` returns a capacity that suffices for all positions. It
 is several times larger than the default, so a force evaluation needs more
-memory and takes somewhat longer, especially under ``jax.vmap``:
+memory and takes somewhat longer, especially under ``jax.vmap``. If you set
+``max_depth``, pass it here as well:
 
 .. code-block:: python
 
@@ -501,8 +550,8 @@ code runs. This has some consequences:
 * If the environment variable ``EQX_ON_ERROR=nan`` is set before Python starts,
   the forces become NaN instead. It changes *all* error checks of Equinox in
   that process.
-* NaN or infinite positions are not an error. They give NaN forces, as direct
-  summation would, so that an adaptive solver can reject the step.
+* NaN or infinite positions are not an error. They give NaN forces for all
+  particles, so that an adaptive solver can reject the step.
 
 Inspecting the tree
 ~~~~~~~~~~~~~~~~~~~
@@ -553,8 +602,9 @@ external driving. General mass matrices, hard constraints, and collision
 events are outside the current scope. Non-None ``IVP.args`` are rejected
 for all three mechanics models; use ``system.params``.
 
-Physical domains are not automatically enforced, and CPax does not
-clip positions or regularise singular potentials. An exact autonomous
+Physical domains are not automatically enforced. CPax does not clip
+positions, and it does not regularise singular potentials unless you ask for
+it, as with the ``softening`` of gravity. An exact autonomous
 Hamiltonian conserves energy, but adaptive Runge--Kutta integration
 generally does not conserve either energy or symplectic structure
 exactly. Inspect drift and convergence; for suitable separable
