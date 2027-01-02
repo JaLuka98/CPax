@@ -79,8 +79,14 @@ def assert_same_forces(forces, expected, positions, masses):
     round differently, and how much depends on the processor. A tolerance
     relative to the force itself is too strict where the pairwise forces on a
     particle nearly cancel.
+
+    Above θ = 0, the rounding of an accepted cell's centre of mass adds to the
+    round-off of the sum. It is about eps |x|, which changes the force of a
+    cell at distance d by a fraction eps |x| / d. In the clustered samples
+    |x| / d is above 10, so a few eps of the pairwise force scale is too strict.
     """
-    np.testing.assert_array_less(force_error(forces, expected), 1e-6 * pairwise_force_scale(positions, masses))
+    tolerance = ROUNDOFF[np.float32] * pairwise_force_scale(positions, masses)
+    np.testing.assert_array_less(force_error(forces, expected), tolerance)
 
 
 # The exact limit and its round-off
