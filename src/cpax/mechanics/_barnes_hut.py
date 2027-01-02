@@ -26,9 +26,9 @@ class BarnesHutGravity(ApproximateGradientForce):
     Hut 1986). The positions have shape ``(N, 2)``, and the forces their shape
     and dtype.
 
-    The algorithm needs O(N log N) operations instead of O(N^2). This version
-    puts correctness first: it inserts the particles one by one, and the time
-    to build the tree also grows with ``max_nodes``.
+    The algorithm needs O(N log N) operations instead of O(N^2). The tree is
+    built for all particles at once, after sorting them by their position in
+    it, so most of the time goes into the walk through the tree.
 
     ``masses``
         Particle masses of shape ``(N,)`` with ``N >= 2``, finite and
@@ -61,7 +61,7 @@ class BarnesHutGravity(ApproximateGradientForce):
     The number of nodes changes during a simulation, mostly through close
     pairs, but ``max_nodes`` cannot. ``build_tree(q).num_nodes`` is therefore
     the requirement at ``q`` only. :meth:`worst_case_max_nodes` is enough for
-    all positions, at the price of a slower tree construction.
+    all positions, at the price of more memory and a slower evaluation.
 
     Values are checked when they are concrete; traced masses, opening angles
     and softening lengths are not checked.
@@ -213,11 +213,12 @@ def _default_max_nodes(num_particles: int, max_depth: int) -> int:
     Uniform and clustered configurations need about 3 nodes per particle, and
     particles along a line or a circle up to 7. A close pair adds a chain of
     four nodes per level, at most ``4 * max_depth``. The second term covers one
-    such chain, so that two particles always reach the depth limit first.
+    such chain.
     """
-    # A compromise (#99, decision 6): the worst case needs several times more
-    # nodes (see worst_case_max_nodes), and spare capacity slows down the
-    # insertion. Many tight pairs exceed this default.
+    # A compromise (#99, decision 6): many tight pairs exceed this default, but
+    # the worst case needs several times more nodes (see worst_case_max_nodes).
+    # Measured for #126 on a CPU, that much spare capacity slows down the whole
+    # force by 5 to 20 % for 16384 particles and by 30 to 50 % under vmap.
     return 1 + 4 * max_depth + 8 * num_particles
 
 
@@ -245,8 +246,7 @@ def _failure_messages(num_particles: int, max_nodes: int, max_depth: int) -> lis
         TreeStatus.NODE_CAPACITY_EXCEEDED: (
             f"node capacity exceeded: the tree needs more than max_nodes={max_nodes} nodes. Increase max_nodes; "
             f"{worst_case} is enough for all positions (BarnesHutGravity.worst_case_max_nodes). "
-            "Particles that coincide or nearly coincide need the most nodes: "
-            "each such pair uses four nodes per level of the tree."
+            "Close pairs need the most nodes: each pair uses up to four nodes per level of the tree."
         ),
         TreeStatus.MAX_DEPTH_EXCEEDED: (
             f"maximum depth exceeded: two particles still share a cell at max_depth={max_depth}. "
