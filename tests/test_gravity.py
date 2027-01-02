@@ -38,12 +38,43 @@ def test_gravity_mechanics_integration():
         (jnp.ones((2, 1)), 1.0, ValueError, "masses must have shape"),
         (jnp.ones(1), 1.0, ValueError, "masses must have shape"),
         (jnp.ones(2, dtype=jnp.int32), 1.0, TypeError, "masses must be floating-point"),
-        (jnp.ones(2), jnp.ones(2), ValueError, "gravitational_constant must be scalar"),
+        (jnp.ones(2), jnp.ones(2), ValueError, "gravitational_constant must be a finite real scalar"),
+        (jnp.ones(2), float("nan"), ValueError, "gravitational_constant must be a finite real scalar"),
+        (jnp.ones(2), True, ValueError, "gravitational_constant must be a finite real scalar"),
     ],
 )
 def test_gravitational_potential_rejects_invalid_parameters(masses, gravitational_constant, exception, message):
     with pytest.raises(exception, match=message):
         gravitational_potential(masses, gravitational_constant=gravitational_constant)
+
+
+def test_traced_gravitational_constant_must_be_scalar():
+    with pytest.raises(ValueError, match="gravitational_constant must be scalar"):
+        jax.jit(lambda constant: gravitational_potential(jnp.ones(2), gravitational_constant=constant)(jnp.eye(2)))(
+            jnp.ones(2)
+        )
+
+
+def test_a_negative_gravitational_constant_gives_repulsion():
+    q = jnp.array([[0.0, 0.0], [1.0, 0.0]])
+    attraction, repulsion = (
+        -jax.grad(gravitational_potential(jnp.ones(2), gravitational_constant=constant))(q) for constant in (1.0, -1.0)
+    )
+    assert float(attraction[0, 0]) > 0
+    np.testing.assert_array_equal(repulsion, -attraction)
+
+
+@pytest.mark.parametrize("x64", [False, True])
+@pytest.mark.parametrize("constant", [2, np.int32(2), jnp.asarray(2, dtype=jnp.int32)])
+def test_an_integer_gravitational_constant_acts_like_a_float(constant, x64):
+    with jax.enable_x64(x64):
+        q = jnp.array([[0.0, 0.0], [1.0, 0.5]], dtype=jnp.float32)
+        masses = jnp.ones(2, dtype=jnp.float32)
+        actual = gravitational_potential(masses, gravitational_constant=constant)(q)
+        expected = gravitational_potential(masses, gravitational_constant=2.0)(q)
+        # In particular, it does not promote single precision with x64 enabled.
+        assert actual.dtype == expected.dtype == jnp.float32
+        np.testing.assert_array_equal(actual, expected)
 
 
 # Plummer softening (#100)

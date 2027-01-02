@@ -26,9 +26,14 @@ class BarnesHutGravity(ApproximateGradientForce):
     Hut 1986). The positions have shape ``(N, 2)``, and the forces their shape
     and dtype.
 
-    The algorithm needs O(N log N) operations instead of O(N^2). The tree is
-    built for all particles at once, after sorting them by their position in
-    it, so most of the time goes into the walk through the tree.
+    The algorithm needs O(N log N) operations instead of O(N^2).
+
+    The force is the mutual gravity of ``masses`` and nothing else. The
+    ``potential`` and the ``params`` of the ``NewtonianSystem`` have no effect
+    on it: a further term in ``potential``, such as an external field, changes
+    ``energy(state)`` but not the motion, and no error is raised. Use
+    :meth:`reference_potential` as the ``potential``. The mechanics guide shows
+    how to add an external field with a small calculation of your own.
 
     ``masses``
         Particle masses of shape ``(N,)`` with ``N >= 2``, finite and
@@ -44,7 +49,8 @@ class BarnesHutGravity(ApproximateGradientForce):
         particles have an error below 10 %. ``θ`` may be traced, for example
         to ``vmap`` over several values.
     ``gravitational_constant``
-        The same default as in :func:`gravitational_potential`.
+        ``4π²`` by default, as in :func:`gravitational_potential`: the value for
+        astronomical units, solar masses and years.
     ``softening``
         Plummer softening length as in :func:`gravitational_potential`, and 0
         by default. It may be traced, like ``θ``. Softening does not help the
@@ -72,8 +78,8 @@ class BarnesHutGravity(ApproximateGradientForce):
     ``cpax.solve(..., throw=False)``, and under ``vmap`` one failing
     configuration stops the whole batch. The environment variable
     ``EQX_ON_ERROR=nan`` replaces the error by NaN forces. Non-finite
-    positions are not an error: they give NaN forces, as direct summation
-    would, so that an adaptive solver can reject the step.
+    positions are not an error: they give NaN forces for all particles, so
+    that an adaptive solver can reject the step.
 
     The forces violate Newton's third law for ``θ > 0``, so the total momentum
     is not conserved exactly. Derivatives of the forces are those of the
@@ -133,7 +139,7 @@ class BarnesHutGravity(ApproximateGradientForce):
         )
 
     @staticmethod
-    def worst_case_max_nodes(num_particles: int, max_depth: int | None = None) -> int:
+    def worst_case_max_nodes(num_particles: int, *, max_depth: int | None = None) -> int:
         """Return a ``max_nodes`` that is enough for all positions of ``num_particles`` particles.
 
         With this capacity, a tree of at most ``max_depth`` levels never runs
@@ -181,7 +187,7 @@ class BarnesHutGravity(ApproximateGradientForce):
 
         ``potential`` and ``params`` are not used: the force follows from the
         masses, the gravitational constant and the softening length of this
-        calculation.
+        calculation. Further terms in ``potential`` are therefore ignored.
         """
         del potential, params
         tree = self.build_tree(q)
@@ -227,7 +233,7 @@ def _report_failure(tree: SpatialTree, forces: Float[Array, "particle 2"]) -> Fl
     non_finite = tree.status == int(TreeStatus.NON_FINITE_POSITIONS)
     forces = jnp.where(non_finite, jnp.nan, forces)
 
-    failed = tree.failed & ~non_finite
+    failed = ~tree.is_success & ~non_finite
     # Under vmap, Equinox shows the message with the largest index in the
     # batch, whether or not that configuration failed. Index 0 for all others
     # keeps non-finite positions elsewhere in the batch from hiding the cause.
@@ -241,7 +247,7 @@ def _report_failure(tree: SpatialTree, forces: Float[Array, "particle 2"]) -> Fl
 
 def _failure_messages(num_particles: int, max_nodes: int, max_depth: int) -> list[str]:
     """Return the error message for every :class:`TreeStatus`, indexed by its code."""
-    worst_case = BarnesHutGravity.worst_case_max_nodes(num_particles, max_depth)
+    worst_case = BarnesHutGravity.worst_case_max_nodes(num_particles, max_depth=max_depth)
     messages = {
         TreeStatus.NODE_CAPACITY_EXCEEDED: (
             f"node capacity exceeded: the tree needs more than max_nodes={max_nodes} nodes. Increase max_nodes; "

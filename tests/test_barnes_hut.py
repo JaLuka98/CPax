@@ -96,7 +96,9 @@ def test_reference_potential_is_gravitational_potential_with_the_same_parameters
         (jnp.ones((2, 1)), {}, ValueError, "masses must have shape"),
         (jnp.ones(1), {}, ValueError, "masses must have shape"),
         (jnp.ones(2, dtype=jnp.int32), {}, TypeError, "masses must be floating-point"),
-        (jnp.ones(2), {"gravitational_constant": jnp.ones(2)}, ValueError, "gravitational_constant must be scalar"),
+        (jnp.ones(2), {"gravitational_constant": jnp.ones(2)}, ValueError, "must be a finite real scalar"),
+        (jnp.ones(2), {"gravitational_constant": float("nan")}, ValueError, "must be a finite real scalar"),
+        (jnp.ones(2), {"gravitational_constant": True}, ValueError, "must be a finite real scalar"),
         (jnp.ones(2), {"softening": -0.1}, ValueError, "softening must be a nonnegative"),
         (jnp.ones(2), {"softening": float("inf")}, ValueError, "softening must be a nonnegative"),
         (jnp.ones(2), {"softening": jnp.ones(2)}, ValueError, "softening must be a nonnegative"),
@@ -252,6 +254,14 @@ def test_forward_derivatives_pass_through_the_failure_check():
     np.testing.assert_allclose(derivative, reference, rtol=0, atol=1e-10 * np.max(np.abs(np.asarray(reference))))
 
 
+def test_forward_derivatives_with_respect_to_an_integer_gravitational_constant():
+    gravity = BarnesHutGravity(jnp.ones(4), gravitational_constant=3)
+    tangent = eqx.tree_at(lambda g: g.gravitational_constant, jax.tree.map(jnp.zeros_like, gravity), jnp.ones(()))
+    forces, derivative = eqx.filter_jvp(lambda g: g(SEPARATE, None, None), (gravity,), (tangent,))
+    # The force is proportional to the gravitational constant.
+    np.testing.assert_allclose(3 * derivative, forces, rtol=1e-6)
+
+
 def test_reverse_mode_derivatives_raise_an_error():
     # JAX cannot differentiate lax.while_loop in reverse mode (#99, decision 13).
     gravity = BarnesHutGravity(jnp.ones(4))
@@ -310,7 +320,7 @@ def test_worst_case_capacity_is_reached_but_never_exceeded():
     pairs = np.concatenate([corners + 0.5 * spacing, corners + 1.5 * spacing])
     positions, masses = jnp.asarray(pairs, dtype=jnp.float32), jnp.ones(32, dtype=jnp.float32)
 
-    bound = BarnesHutGravity.worst_case_max_nodes(32, max_depth)
+    bound = BarnesHutGravity.worst_case_max_nodes(32, max_depth=max_depth)
     tree = build_tree(positions, masses, jnp.zeros(2), 1.0, max_nodes=bound, max_depth=max_depth)
     assert int(tree.status) == TreeStatus.SUCCESS
     assert int(tree.num_nodes) == bound
@@ -320,7 +330,8 @@ def test_worst_case_capacity_is_reached_but_never_exceeded():
 def test_worst_case_capacity_uses_the_default_depth(x64, max_depth):
     with jax.enable_x64(x64):
         assert BarnesHutGravity.worst_case_max_nodes(2) == 1 + 4 * max_depth
-        assert BarnesHutGravity.worst_case_max_nodes(100) == BarnesHutGravity.worst_case_max_nodes(100, max_depth)
+        explicit = BarnesHutGravity.worst_case_max_nodes(100, max_depth=max_depth)
+        assert BarnesHutGravity.worst_case_max_nodes(100) == explicit
 
 
 def test_worst_case_capacity_fits_pairs_that_exceed_the_default():
@@ -332,10 +343,16 @@ def test_worst_case_capacity_fits_pairs_that_exceed_the_default():
     assert int(BarnesHutGravity(masses, max_nodes=max_nodes).build_tree(q).status) == TreeStatus.SUCCESS
 
 
-@pytest.mark.parametrize("arguments", [(0,), (2.0,), (4, 0)])
-def test_worst_case_capacity_rejects_invalid_arguments(arguments):
+@pytest.mark.parametrize(("num_particles", "options"), [(0, {}), (2.0, {}), (4, {"max_depth": 0})])
+def test_worst_case_capacity_rejects_invalid_arguments(num_particles, options):
     with pytest.raises(ValueError, match="must be a positive integer"):
-        BarnesHutGravity.worst_case_max_nodes(*arguments)
+        BarnesHutGravity.worst_case_max_nodes(num_particles, **options)
+
+
+def test_worst_case_capacity_takes_the_depth_by_keyword_only():
+    # A second positional number could be mistaken for the dimension (#131).
+    with pytest.raises(TypeError, match="positional argument"):
+        BarnesHutGravity.worst_case_max_nodes(1000, 3)
 
 
 # Reporting a tree that cannot be built
@@ -454,3 +471,46 @@ def test_solve_raises_a_failed_tree_even_without_throw():
     problem = two_body_problem([[0.0, 0.0], [1.0, 0.0]], max_nodes=1)
     with pytest.raises(RuntimeError, match="node capacity exceeded"):
         cpax.solve(problem, solver=VelocityVerlet(allow_approximate_force=True), dt0=0.01, throw=False)
+
+
+# Terms of the potential besides gravity
+
+
+def external_potential(q):
+    return 2.5 * jnp.sum(q**2)
+
+
+class GravityInExternalField(ApproximateGradientForce):
+    """The recipe for an external field in docs/source/physics/mechanics.rst."""
+
+    gravity: BarnesHutGravity
+    momentum_conserving = False
+
+    def __call__(self, q, potential, params):
+        return self.gravity(q, potential, params) - jax.grad(external_potential)(q)
+
+
+def test_further_terms_of_the_potential_do_not_change_the_force():
+    # A documented limitation. Only the energy contains the further term.
+    gravity = BarnesHutGravity(jnp.ones(4))
+    reference = gravity.reference_potential()
+    alone = NewtonianSystem(potential=reference, mass=1.0, force_calculation=gravity)
+    in_field = NewtonianSystem(
+        potential=lambda q: reference(q) + external_potential(q), mass=1.0, force_calculation=gravity
+    )
+    np.testing.assert_array_equal(in_field.force(SEPARATE), alone.force(SEPARATE))
+    state = PhaseSpaceState(q=SEPARATE, p=jnp.zeros_like(SEPARATE))
+    assert float(in_field.energy(state)) > float(alone.energy(state))
+
+
+def test_an_external_field_can_be_added_in_a_custom_calculation():
+    q, masses = clustered(32, 5)
+    gravity = BarnesHutGravity(masses, opening_angle=0.0)
+    reference = gravity.reference_potential()
+    system = NewtonianSystem(
+        potential=lambda q: reference(q) + external_potential(q),
+        mass=masses,
+        force_calculation=GravityInExternalField(gravity),
+    )
+    expected = -jax.grad(lambda q: reference(q) + external_potential(q))(q)
+    np.testing.assert_allclose(system.force(q), expected, atol=1e-5 * np.max(np.abs(expected)))

@@ -93,7 +93,7 @@ def _insert_particle(
         tree = state.tree
         is_occupied = tree.particle_index[state.leaf] != -1
         can_subdivide = (state.depth < max_depth) & (tree.num_nodes + 4 <= max_nodes)
-        return ~tree.failed & is_occupied & can_subdivide
+        return tree.is_success & is_occupied & can_subdivide
 
     def subdivide(state: _SubdivisionState) -> _SubdivisionState:
         tree, leaf = state.tree, state.leaf
@@ -143,7 +143,7 @@ def _insert_particle(
     # otherwise the leaf keeps its entry.
     leaf_particle = tree.particle_index[leaf]
     is_empty = leaf_particle == -1
-    particle_index = tree.particle_index.at[leaf].set(jnp.where(is_empty & ~tree.failed, particle, leaf_particle))
+    particle_index = tree.particle_index.at[leaf].set(jnp.where(is_empty & tree.is_success, particle, leaf_particle))
 
     # A leaf that is still occupied means that a limit was reached. At
     # max_depth, more nodes would not help, so the depth failure takes
@@ -153,7 +153,7 @@ def _insert_particle(
         int(TreeStatus.MAX_DEPTH_EXCEEDED),
         int(TreeStatus.NODE_CAPACITY_EXCEEDED),
     ).astype(jnp.int32)
-    status = jnp.where(is_empty | tree.failed, tree.status, limit_status)
+    status = jnp.where(is_empty | ~tree.is_success, tree.status, limit_status)
 
     return dataclasses.replace(tree, particle_index=particle_index, status=status)
 

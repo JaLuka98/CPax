@@ -30,10 +30,12 @@ class TreeStatus(IntEnum):
     ``NON_FINITE_POSITIONS``
         A particle coordinate is NaN or infinite.
     ``INVALID_ROOT``
-        The root centre is not finite, or its half-width is not positive and
-        finite.
+        The positions are too large for their floating-point dtype: the root
+        square that contains them overflows.
     ``PARTICLE_OUTSIDE_ROOT``
-        A particle lies outside the closed root square.
+        Internal check: a particle lies outside the root square. This cannot
+        happen in a tree from ``BarnesHutGravity``, which derives the root
+        square from the positions.
     """
 
     SUCCESS = 0
@@ -48,8 +50,8 @@ class SpatialTree(eqx.Module):
     """Flat-array representation of a 2D spatial tree (quadtree).
 
     ``BarnesHutGravity.build_tree`` returns a tree for inspection and
-    plotting. A tree is read-only: users never create or change one. Like
-    every public CPax type, it is an Equinox module and a JAX PyTree.
+    plotting. A tree is read-only: users never create or change one. It is an
+    Equinox module and therefore a JAX PyTree.
 
     Every per-node array has the fixed length ``max_nodes`` along its first
     axis, and only the first ``num_nodes`` entries are in use. Node 0 is the
@@ -76,7 +78,8 @@ class SpatialTree(eqx.Module):
     ``status``
         Integer :class:`TreeStatus` code. Anything but ``SUCCESS`` means that
         the tree could not be built. It then consists of the root alone,
-        without particles and without mass.
+        without particles and without mass. :attr:`is_success` is the short
+        form.
     """
 
     # The jaxtyping annotations document shapes; they are not checked at
@@ -96,9 +99,9 @@ class SpatialTree(eqx.Module):
     status: Integer[Array, ""]
 
     @property
-    def failed(self) -> Bool[Array, ""]:
-        """Whether construction failed (``status != SUCCESS``), so that the tree contains no particles."""
-        return jnp.not_equal(self.status, int(TreeStatus.SUCCESS))
+    def is_success(self) -> Bool[Array, ""]:
+        """JAX-compatible indicator that the tree was built and contains every particle."""
+        return jnp.equal(self.status, int(TreeStatus.SUCCESS))
 
 
 # The construction helpers below are module functions rather than methods, so
@@ -287,7 +290,7 @@ def _create_nodes(
     geometry_of_children = jax.vmap(jax.vmap(_child_geometry, in_axes=(None, None, 0)), in_axes=(0, 0, None))
 
     def has_cells_to_subdivide(state: _CreationState) -> Bool[Array, ""]:
-        return ~state.tree.failed & (state.depth <= last_depth)
+        return state.tree.is_success & (state.depth <= last_depth)
 
     def subdivide_level(state: _CreationState) -> _CreationState:
         tree, depth, node = state.tree, state.depth, state.node
@@ -345,7 +348,7 @@ def _fill_leaves(
     """
     # Without nodes below the root, all particles of a failed tree would end
     # up in the root.
-    leaf = jnp.where(tree.failed, tree.children.shape[0], leaf)
+    leaf = jnp.where(tree.is_success, leaf, tree.children.shape[0])
     return dataclasses.replace(
         tree,
         particle_index=tree.particle_index.at[leaf].set(particle, mode="drop"),

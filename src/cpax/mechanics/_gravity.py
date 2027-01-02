@@ -5,17 +5,20 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 
-from cpax._validation import as_array, nonnegative_real
+from cpax._validation import as_array, finite_real, nonnegative_real
 
 
 def _nonnegative_scalar(name: str, value: float | jax.Array) -> jax.Array:
-    """Return a parameter that may be traced as a scalar array.
+    """Return a nonnegative parameter that may be traced as a scalar array.
 
-    The value is checked when it is concrete. The shape is static, so it is
-    checked for traced values as well.
+    The value is checked when it is concrete.
     """
     nonnegative_real(name, value)
-    array = as_array(value, f"{name} must be a real scalar.", float_scalars=True)
+    return _scalar_array(name, as_array(value, f"{name} must be a real scalar.", float_scalars=True))
+
+
+def _scalar_array(name: str, array: jax.Array) -> jax.Array:
+    """Return ``array`` after checking its shape, which is static and therefore known for traced values as well."""
     if array.shape != ():
         raise ValueError(f"{name} must be scalar.")
     return array
@@ -30,14 +33,21 @@ def _checked_gravity_parameters(
     their validations cannot drift apart (#99, decision 1).
     """
     masses = jnp.asarray(masses)
-    constant = jnp.asarray(gravitational_constant)
 
     if masses.ndim != 1 or masses.shape[0] < 2:
         raise ValueError("masses must have shape (N,) for N >= 2.")
     if masses.dtype.kind != "f":
         raise TypeError("masses must be floating-point.")
-    if constant.shape != ():
-        raise ValueError("gravitational_constant must be scalar.")
+
+    # Negative values are allowed: they describe a repulsive 1/r interaction.
+    finite_real("gravitational_constant", gravitational_constant)
+    constant = as_array(gravitational_constant, "gravitational_constant must be a real scalar.")
+    if constant.dtype.kind in "iu":
+        # An integer field could not be differentiated. The product is weakly
+        # typed, so G = 1 promotes the dtype of the positions no more than
+        # G = 1.0 does.
+        constant = 1.0 * constant
+    constant = _scalar_array("gravitational_constant", constant)
     return masses, constant, _nonnegative_scalar("softening", softening)
 
 
