@@ -1,8 +1,8 @@
-"""Benchmark Barnes-Hut gravity against direct summation (CPax issue #99).
+"""Benchmark Barnes-Hut gravity against direct summation (CPax issues #99 and #126).
 
 Usage example (from ``benchmarks/``):
 
-    uv run barnes_hut_comparison.py --sizes 256 1024 4096 16384 --output report.json
+    uv run barnes_hut_comparison.py --sizes 256 1024 4096 16384 65536 --output report.json
 
 For particles in a plane, the script measures one force evaluation with
 
@@ -15,8 +15,7 @@ For particles in a plane, the script measures one force evaluation with
 
 The two parts of Barnes-Hut are also measured on their own: ``tree
 construction``, which does not depend on θ, and ``traversal θ``, the forces from
-a finished tree. The construction moves much memory, so its time can scatter by
-tens of percent for many particles.
+a finished tree.
 
 It reports compilation time, run time, the compiler's estimate of the memory for
 temporary arrays and the result, and the relative force error of each particle
