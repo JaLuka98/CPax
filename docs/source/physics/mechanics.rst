@@ -3,7 +3,8 @@ Mechanics
 
 The ``cpax.mechanics`` package provides ``NewtonianSystem``,
 ``ForcedNewtonianSystem``, ``HamiltonianSystem``, canonical
-``PhaseSpaceState``, and an unsoftened Newtonian gravitational potential.
+``PhaseSpaceState``, a Newtonian gravitational potential with optional
+softening, and a Barnes--Hut approximation of its force in two dimensions.
 For runnable pendulum, coupled-oscillator and Duffing demonstrations, see
 :doc:`../examples/mechanics`.
 
@@ -103,7 +104,7 @@ two contract tiers:
      - ``AutodiffForce`` (default), ``ExplicitConservativeForce``
    * - ``ApproximateGradientForce``
      - ``F(q) ≈ -grad(V)(q)`` with a method-specific, controllable error
-     - Hierarchical N-body methods such as Barnes--Hut tree codes or fast
+     - ``BarnesHutGravity``; other hierarchical N-body methods such as fast
        multipole methods (FMM)
 
 Barnes--Hut and FMM are *examples* of the approximate tier; neither is
@@ -126,7 +127,7 @@ The tier therefore changes which statements about the model remain true:
    * - Total momentum (translation-invariant ``V``)
      - Conserved
      - Conserved only if the class declares ``momentum_conserving = True``
-       (e.g. symmetric FMM); standard Barnes--Hut violates Newton's third law
+       (e.g. symmetric FMM); ``BarnesHutGravity`` violates Newton's third law
    * - ``VelocityVerlet``
      - Symplectic
      - Explicit opt-in only; time-reversible and volume-preserving, **not**
@@ -228,42 +229,14 @@ Every calculation must satisfy the following contract:
   zero), so that convergence towards ``-grad(V)`` can be tested.
 * The reference potential must describe the *same* model that the
   calculation approximates: the same gravitating masses, gravitational
-  constant and softening. CPax's ``gravitational_potential`` is unsoftened;
-  a softened tree code needs a correspondingly softened reference potential.
+  constant and softening.
 
-A Barnes--Hut calculation for the gravitational N-body problem would have
-this shape (the tree construction and traversal are omitted):
-
-.. code-block:: python
-
-   from typing import ClassVar
-
-   import equinox as eqx
-   import jax
-   from cpax.mechanics import ApproximateGradientForce, NewtonianSystem, gravitational_potential
-
-   class BarnesHutGravity(ApproximateGradientForce):
-       """Monopole tree approximation of gravitational_potential(masses)."""
-
-       masses: jax.Array
-       opening_angle: float = eqx.field(static=True)
-       momentum_conserving: ClassVar[bool] = False
-
-       def __call__(self, q, potential, params):
-           del potential, params  # The tree uses the particle data directly.
-           ...  # Build a tree from q, then traverse it with the opening criterion.
-           return forces  # Shape (N, D): forces, not accelerations.
-
-   system = NewtonianSystem(
-       potential=gravitational_potential(masses),  # Reference model and energy.
-       mass=masses,
-       force_calculation=BarnesHutGravity(masses, opening_angle=0.5),
-   )
-
-A fast multipole method would subclass ``ApproximateGradientForce`` in the
-same way, declaring ``momentum_conserving = True`` only if its interactions
-are symmetrised. In JAX, such methods need statically bounded tree sizes
-(maximum depth or node count) to remain compatible with ``jit`` and ``vmap``.
+``BarnesHutGravity`` is a complete example of an approximate calculation; see
+:ref:`barnes-hut-gravity`. A fast multipole method would subclass
+``ApproximateGradientForce`` in the same way, declaring
+``momentum_conserving = True`` only if its interactions are symmetrised. In
+JAX, such methods need statically bounded tree sizes (maximum depth or node
+count) to remain compatible with ``jit`` and ``vmap``.
 
 General Hamiltonians
 --------------------
@@ -307,8 +280,266 @@ units, solar masses and years; another value may be supplied explicitly.
 
 The diagonal self-interaction terms are excluded before differentiating
 the pairwise distances. Two *distinct* bodies at the same coordinates
-are still physically singular: there is no automatic collision softening.
-The :doc:`../examples/advanced` page illustrates a planetary system.
+are still physically singular, unless the interaction is softened (see below).
+The :doc:`../examples/advanced` page illustrates a planetary system. For many
+particles in a plane, :ref:`barnes-hut-gravity` approximates the same force
+without storing all pairs.
+
+Softening
+~~~~~~~~~
+
+Gravity is unsoftened by default. The optional ``softening`` length ``ε``
+replaces the distance ``r`` of every pair by ``sqrt(r**2 + ε**2)`` (Plummer
+softening):
+
+.. math::
+
+   V_\varepsilon(q) = -G \sum_{i<j}
+   \frac{m_i m_j}{\sqrt{r_{ij}^2 + \varepsilon^2}}.
+
+.. code-block:: python
+
+   softened = NewtonianSystem(
+       potential=gravitational_potential(masses, softening=0.05),
+       mass=masses,
+   )
+
+At separations much larger than ``ε``, this is Newtonian gravity. At smaller
+separations, the force stays bounded and vanishes at ``r = 0``. Each particle
+then attracts the others like a sphere of size ``ε`` (a Plummer sphere) and not
+like a point.
+
+* **Use it for collisionless systems** such as galaxies, star clusters or
+  dark-matter haloes, where the particles sample a smooth mass distribution.
+  Close encounters of two such particles are artefacts of the sampling: they
+  scatter the particles and require tiny time steps.
+* **Do not use it for real point masses** such as planets or a binary star. It
+  changes their orbits.
+
+The choice of ``ε`` is a compromise. A larger value reduces the noise and allows
+larger time steps, but it makes the force too weak at separations up to a few
+``ε``. CPax does not choose ``ε`` for you. To see whether a result depends on
+it, repeat the simulation with a smaller and a larger value.
+
+The softened force is still the exact gradient of a smooth potential, so
+``VelocityVerlet`` remains symplectic. ``system.energy(state)`` contains the
+softening as well: it is the energy that the softened model conserves.
+
+.. _barnes-hut-gravity:
+
+Barnes--Hut gravity in two dimensions
+-------------------------------------
+
+``gravitational_potential`` sums over all pairs of particles, so its time and
+memory grow as ``O(N^2)``. ``BarnesHutGravity`` approximates the same force
+with a tree code [BarnesHut1986]_ for positions of shape ``(N, 2)``. The
+particles move in a plane, but the interaction is still the ``1/r`` potential
+of three-dimensional space. Every force evaluation does the following:
+
+1. It divides a square that contains all particles into four quadrants, and
+   each quadrant again, until every cell holds at most one particle.
+2. It computes the total mass and the centre of mass of every cell.
+3. For every particle, it walks through the tree from the root. A cell that is
+   far enough away acts like a single mass at its centre of mass. A cell that
+   is too close is opened, and its four children are examined instead.
+
+.. code-block:: python
+
+   import cpax
+   import jax
+   import jax.numpy as jnp
+   from cpax.mechanics import BarnesHutGravity, NewtonianSystem, PhaseSpaceState
+   from cpax.solvers import VelocityVerlet
+
+   masses = jnp.full(64, 1 / 64)
+   positions = jax.random.normal(jax.random.key(0), (64, 2))
+   momenta = jnp.zeros_like(positions)
+
+   gravity = BarnesHutGravity(masses, opening_angle=0.5)
+   system = NewtonianSystem(
+       potential=gravity.reference_potential(),  # Same masses and G as the tree.
+       mass=masses,
+       force_calculation=gravity,
+   )
+   problem = cpax.IVP(system, PhaseSpaceState(q=positions, p=momenta), (0.0, 0.01))
+   solution = cpax.solve(
+       problem,
+       solver=VelocityVerlet(allow_approximate_force=True),
+       dt0=1e-4,
+   )
+
+Only the masses are required. ``reference_potential()`` returns
+``gravitational_potential`` with the same masses, gravitational constant and
+softening, so the model and its approximation cannot disagree. The
+:doc:`../examples/barnes_hut_cluster` example simulates a star cluster.
+
+**When to use it.** This version is a correct and tested reference
+implementation, not a fast one. On a CPU, direct summation was more than ten
+times faster for 1024 particles and about three times faster for 16384, the
+largest number we compared. Almost all of that time goes into building the
+tree, because the particles are inserted one by one. The advantage today is
+memory: about 20 MB instead of 1 GB for 16384 particles, because
+``gravitational_potential`` stores all pairs. The scripts and the full results
+are in the `benchmarks directory
+<https://github.com/JaLuka98/CPax/tree/main/benchmarks>`_ of the repository.
+
+Accuracy and the opening angle
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A cell of side ``s`` acts as a single mass on a particle if
+
+.. math::
+
+   d > \frac{s}{\theta} + \delta,
+
+where ``d`` is the distance from the particle to the cell's centre of mass,
+and ``θ`` is the ``opening_angle`` between 0 and 1. The offset ``δ`` is the
+distance between the cell's centre of mass and its geometric centre. It avoids
+large errors for cells whose mass is concentrated near an edge
+[SalmonWarren1994]_.
+
+Smaller angles are more accurate and slower. At ``θ = 0``, every cell is
+opened, and the result is the exact pairwise sum up to round-off. The table
+shows the relative force error for 512 particles in single precision without
+softening, distributed uniformly, as a Gaussian, or in four clusters:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 35 35
+
+   * - ``opening_angle``
+     - Median error
+     - 99 % of the particles are below
+   * - 0.25
+     - 0.1 %
+     - 1 %
+   * - 0.5 (default)
+     - 0.5 to 0.8 %
+     - 5 to 8 %
+   * - 0.75
+     - 1.4 to 2.1 %
+     - 15 to 24 %
+   * - 1
+     - 2.9 to 3.8 %
+     - 32 to 39 %
+
+The errors depend only weakly on the number of particles. For 16384 particles
+and the default angle, the median was about 1 %, and 99 % of the particles were
+below 10 %.
+
+To choose an angle for your own system, compare it with the exact limit. The
+opening angle is an array field, so ``jax.vmap`` evaluates several values at
+once:
+
+.. code-block:: python
+
+   def force(opening_angle):
+       gravity = BarnesHutGravity(masses, opening_angle=opening_angle)
+       return NewtonianSystem(
+           potential=gravity.reference_potential(),
+           mass=masses,
+           force_calculation=gravity,
+       ).force(positions)
+
+   exact, *approximate = jax.vmap(force)(jnp.array([0.0, 0.25, 0.5, 1.0]))
+
+``BarnesHutGravity(masses, softening=...)`` softens the force as described
+above, for single particles and for whole cells. The opening criterion does not
+depend on the softening.
+
+Conservation laws and solvers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For ``θ > 0``, particle A may feel the cell that contains particle B, while B
+feels A directly. The two forces then do not cancel, so total momentum and
+angular momentum are not conserved exactly. Monitor them together with the
+energy.
+
+``VelocityVerlet`` is not symplectic with an approximate force and therefore
+requires ``allow_approximate_force=True``; see :doc:`../concepts/solvers`. The
+adaptive Runge--Kutta methods never claim to be symplectic and need no opt-in.
+
+``system.energy(state)`` evaluates the reference potential, which takes
+``O(N^2)`` time and memory. For many particles, evaluate it at a few saved
+points, one after the other with ``jax.lax.map`` instead of ``jax.vmap``.
+
+Node capacity and failures
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+JAX needs arrays of fixed size, so the tree has room for ``max_nodes`` nodes
+and at most ``max_depth`` levels. The default depth resolves the coordinates
+to the precision of their dtype. The default capacity is
+``1 + 4 * max_depth + 8 * N``, while scattered particles need about 3 nodes
+per particle. Close pairs need more: a pair that is ``k`` times closer than
+its neighbours adds about ``4 * log2(k)`` nodes.
+
+The number of nodes changes as the particles move, so the initial positions do
+not tell you how many a simulation will need. If the default is not enough,
+``worst_case_max_nodes`` returns a capacity that suffices for all positions. It
+is several times larger than the default and makes building the tree slower:
+
+.. code-block:: python
+
+   max_nodes = BarnesHutGravity.worst_case_max_nodes(len(masses))
+   gravity = BarnesHutGravity(masses, max_nodes=max_nodes)
+
+A tree that cannot be built raises an error that names the cause:
+
+* **Node capacity exceeded:** increase ``max_nodes``.
+* **Maximum depth exceeded:** two particles coincide or are too close to be
+  separated, which softening does not change. If they are distinct, increase
+  ``max_depth`` or use double precision.
+
+The cause depends on the positions, so the error appears while the compiled
+code runs. This has some consequences:
+
+* ``cpax.solve(..., throw=False)`` does not suppress the error, and no partial
+  solution is returned.
+* Under ``jax.vmap``, one failing configuration stops the whole batch.
+* If the environment variable ``EQX_ON_ERROR=nan`` is set before Python starts,
+  the forces become NaN instead. It changes *all* error checks of Equinox in
+  that process.
+* NaN or infinite positions are not an error. They give NaN forces, as direct
+  summation would, so that an adaptive solver can reject the step.
+
+Inspecting the tree
+~~~~~~~~~~~~~~~~~~~
+
+``build_tree(q)`` returns the tree that a force evaluation at ``q`` uses, as a
+read-only ``SpatialTree``. Only its first ``num_nodes`` entries are in use. For
+example, these are the squares of all occupied leaves, ready for plotting:
+
+.. code-block:: python
+
+   from cpax.mechanics import TreeStatus
+
+   tree = gravity.build_tree(positions)
+   assert tree.status == TreeStatus.SUCCESS
+
+   occupied = tree.particle_index != -1
+   side = 2 * tree.half_width[occupied]
+   lower_left = tree.center[occupied] - side[:, None] / 2
+
+Unlike a force evaluation, ``build_tree`` does not raise an error if the tree
+cannot be built: ``tree.status`` names the cause. Use ``equinox.filter_jit`` to
+compile it.
+
+Derivatives
+~~~~~~~~~~~
+
+Derivatives of the force are those of the approximation. They need forward mode
+(``jax.jvp`` or ``jax.jacfwd``), because JAX cannot differentiate the while
+loops of the tree in reverse mode; ``jax.grad`` raises an error. A complete
+simulation through ``cpax.solve`` cannot be differentiated with this force at
+present, because ``cpax.solve`` supports reverse mode only. Use direct summation
+for that.
+
+.. [BarnesHut1986] J. Barnes and P. Hut, "A hierarchical O(N log N)
+   force-calculation algorithm", *Nature* 324, 446--449 (1986),
+   `doi:10.1038/324446a0 <https://doi.org/10.1038/324446a0>`_.
+.. [SalmonWarren1994] J. K. Salmon and M. S. Warren, "Skeletons from the
+   treecode closet", *Journal of Computational Physics* 111, 136--155 (1994),
+   `doi:10.1006/jcph.1994.1050 <https://doi.org/10.1006/jcph.1994.1050>`_.
 
 Scope and numerical accuracy
 ----------------------------
