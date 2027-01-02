@@ -171,8 +171,8 @@ Always check convergence and invariants for the physical system at hand.
 The symplectic guarantee also requires an exact-gradient force calculation
 (see :doc:`../physics/mechanics`). ``cpax.solve`` rejects a
 ``NewtonianSystem`` whose ``force_calculation`` is an
-``ApproximateGradientForce``, such as a Barnes--Hut or fast multipole
-approximation, unless the solver is constructed as
+``ApproximateGradientForce``, such as ``BarnesHutGravity``, unless the solver
+is constructed as
 ``VelocityVerlet(allow_approximate_force=True)``. The kick of an approximate
 force is not a symplectic map, because the force Jacobian is not symmetric.
 The scheme then remains time-reversible and volume-preserving, provided the
