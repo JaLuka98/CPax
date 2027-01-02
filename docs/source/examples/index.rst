@@ -12,3 +12,4 @@ workflow.
    simple
    mechanics
    advanced
+   barnes_hut_cluster
