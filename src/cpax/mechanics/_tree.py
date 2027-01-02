@@ -15,17 +15,18 @@ from cpax._validation import positive_integer
 class TreeStatus(IntEnum):
     """Outcome of building a :class:`SpatialTree`.
 
-    Construction stops at the first failure, so the status names exactly one
-    cause. Like :class:`cpax.results.SolutionStatus`, the code is stored as an
-    integer array, so that it can be inspected under JAX transformations.
+    The status names exactly one cause: first a problem with the input, then
+    the depth limit, then the node capacity. Like
+    :class:`cpax.results.SolutionStatus`, the code is stored as an integer
+    array, so that it can be inspected under JAX transformations.
 
     ``SUCCESS``
         The tree contains every particle.
     ``NODE_CAPACITY_EXCEEDED``
-        Subdividing a leaf needs four more nodes than ``max_nodes`` allows.
+        The tree needs more than ``max_nodes`` nodes.
     ``MAX_DEPTH_EXCEEDED``
-        Two particles share a leaf at ``max_depth``, for example coincident
-        particles.
+        Two particles share a cell at ``max_depth``, for example coincident
+        particles. More nodes would not separate them.
     ``NON_FINITE_POSITIONS``
         A particle coordinate is NaN or infinite.
     ``INVALID_ROOT``
@@ -52,9 +53,9 @@ class SpatialTree(eqx.Module):
 
     Every per-node array has the fixed length ``max_nodes`` along its first
     axis, and only the first ``num_nodes`` entries are in use. Node 0 is the
-    root. Subdividing a leaf appends its four children after the nodes in use,
-    so every child has a higher index than its parent. A node has either all
-    four children or none.
+    root. The nodes are stored level by level, and the four children of a node
+    follow each other, so every child has a higher index than its parent. A
+    node has either all four children or none.
 
     ``children``
         Node indices of the upper-left, upper-right, lower-left and
@@ -74,7 +75,8 @@ class SpatialTree(eqx.Module):
         depth 0.
     ``status``
         Integer :class:`TreeStatus` code. Anything but ``SUCCESS`` means that
-        construction could not be completed.
+        the tree could not be built. It then consists of the root alone,
+        without particles and without mass.
     """
 
     # The jaxtyping annotations document shapes; they are not checked at
@@ -95,7 +97,7 @@ class SpatialTree(eqx.Module):
 
     @property
     def failed(self) -> Bool[Array, ""]:
-        """Whether construction failed (``status != SUCCESS``), so that particles may be missing."""
+        """Whether construction failed (``status != SUCCESS``), so that the tree contains no particles."""
         return jnp.not_equal(self.status, int(TreeStatus.SUCCESS))
 
 
@@ -145,7 +147,7 @@ def _empty_tree(
 
 
 # _child_slot() and _child_geometry() are the only code that encodes the child
-# ordering (#99, decision 8); the insertion below uses both.
+# ordering (#99, decision 8); the construction below uses both.
 
 
 def _child_slot(
@@ -185,192 +187,207 @@ def _child_geometry(
     return child_center, child_half_width
 
 
-class _SubdivisionState(NamedTuple):
-    """Loop state of the subdivisions in :func:`_insert_particle`.
+# The tree does not depend on the order of the particles, so it is built for all
+# of them at once (#126; sorted keys for tree codes go back to Warren & Salmon
+# 1993): sort the particles by their paths through the tree, and then create
+# all cells of one level in a single step. In the sorted order, the particles
+# of every cell are neighbours.
+
+# Each level of a path takes two bits, and an int32 has room for 15 of them next
+# to its sign. JAX has no 64-bit integers unless x64 is enabled.
+_LEVELS_PER_KEY = 15
+
+
+def _particle_paths(
+    positions: Float[Array, "particle 2"],
+    root_center: Float[Array, " 2"],
+    root_half_width: Float[Array, ""],
+    max_depth: int,
+) -> Integer[Array, "level particle"]:
+    """Return the path of every particle: row ``k`` holds its child slots in the cells at depth ``k``.
+
+    The paths go down to cells at ``max_depth``, whether or not the tree needs them.
+    """
+
+    def descend(
+        cells: tuple[Float[Array, "particle 2"], Float[Array, " particle"]], _: None
+    ) -> tuple[tuple[Float[Array, "particle 2"], Float[Array, " particle"]], Integer[Array, " particle"]]:
+        center, half_width = cells
+        slot = jax.vmap(_child_slot)(positions, center)
+        return jax.vmap(_child_geometry)(center, half_width, slot), slot
+
+    root = (jnp.broadcast_to(root_center, positions.shape), jnp.broadcast_to(root_half_width, positions.shape[:1]))
+    _, paths = jax.lax.scan(descend, root, length=max_depth)
+    return paths
+
+
+def _path_order(paths: Integer[Array, "level particle"]) -> Integer[Array, " particle"]:
+    """Return the indices that sort the particles by their paths, the slot at the root first (Morton order)."""
+    keys = []
+    for first in range(0, paths.shape[0], _LEVELS_PER_KEY):
+        levels = paths[first : first + _LEVELS_PER_KEY]
+        # The slots are the digits of a number in base 4.
+        place_values = 4 ** jnp.arange(levels.shape[0] - 1, -1, -1, dtype=jnp.int32)
+        keys.append(place_values @ levels)
+    # jnp.lexsort takes the most significant key last.
+    return jnp.lexsort(keys[::-1]).astype(jnp.int32)
+
+
+def _deepest_shared_cells(
+    sorted_paths: Integer[Array, "level particle"],
+) -> tuple[Integer[Array, " particle"], Integer[Array, " particle"]]:
+    """Return the depth of the deepest cell that each particle shares with its predecessor and with its successor.
+
+    Two particles share the root (depth 0) and one more cell for every slot
+    that their paths have in common from the start. The first particle has no
+    predecessor and the last one no successor, which gives -1.
+    """
+    same_slot = sorted_paths[:, 1:] == sorted_paths[:, :-1]
+    shared = jnp.sum(jnp.cumprod(same_slot, axis=0, dtype=jnp.int32), axis=0, dtype=jnp.int32)
+    no_neighbour = jnp.full(1, -1, dtype=jnp.int32)
+    return jnp.concatenate([no_neighbour, shared]), jnp.concatenate([shared, no_neighbour])
+
+
+class _CreationState(NamedTuple):
+    """Loop state of :func:`_create_nodes`.
 
     A NamedTuple is a JAX PyTree without extra registration, unlike a plain
     dataclass, so it can be the carry of ``lax.while_loop`` directly.
     """
 
     tree: SpatialTree
-    # The leaf the particle has reached and its depth (the root has depth 0).
-    leaf: Integer[Array, ""]
+    # The cells at this depth are subdivided next.
     depth: Integer[Array, ""]
+    # The deepest existing node that contains each sorted particle.
+    node: Integer[Array, " particle"]
+    # Row k lists the subdivided cells at depth k, each at its first particle;
+    # all other entries are max_nodes.
+    subdivided: Integer[Array, "level particle"]
 
 
-def _find_leaf(
+def _create_nodes(
     tree: SpatialTree,
-    position: Float[Array, " 2"],
-) -> tuple[Integer[Array, ""], Integer[Array, ""]]:
-    """Return the leaf of ``tree`` whose cell contains ``position``, and its depth.
+    sorted_paths: Integer[Array, "level particle"],
+    shared_with_previous: Integer[Array, " particle"],
+    shared_with_next: Integer[Array, " particle"],
+) -> _CreationState:
+    """Create all nodes below the root of ``tree``, one level per pass.
 
-    The tree is only read, so it is closed over and not part of the loop
-    state. XLA would otherwise copy whole node arrays at every level.
+    Every cell with at least two particles gets four children. The caller
+    checks both limits first; a failed tree keeps only its root.
     """
-
-    def is_internal(state: tuple[Integer[Array, ""], Integer[Array, ""]]) -> Bool[Array, ""]:
-        node, _ = state
-        return jnp.any(tree.children[node] != -1)
-
-    def descend(
-        state: tuple[Integer[Array, ""], Integer[Array, ""]],
-    ) -> tuple[Integer[Array, ""], Integer[Array, ""]]:
-        node, depth = state
-        slot = _child_slot(position, tree.center[node])
-        return tree.children[node, slot], depth + 1
-
-    root = jnp.array(0, dtype=jnp.int32)
-    return jax.lax.while_loop(is_internal, descend, (root, jnp.array(0, dtype=jnp.int32)))
-
-
-def _insert_particle(
-    tree: SpatialTree,
-    positions: Float[Array, "particle 2"],
-    particle: Integer[Array, ""] | int,
-) -> SpatialTree:
-    """Insert one particle into ``tree``, subdividing occupied leaves.
-
-    The search for the particle's leaf only reads the tree. An occupied leaf
-    is then subdivided until the two particles lie in different leaves.
-
-    The root has depth 0, and ``tree.max_depth`` is the depth of the deepest
-    node that may be created. If the particle cannot be placed within that
-    depth or the node capacity, the status records the cause: the failing
-    subdivision writes nothing, earlier subdivisions are kept, and the
-    particle is not stored. A tree that has already failed is returned
-    unchanged.
-    """
-    # Coincident particles are not handled specially: they share every cell,
-    # so they fail with MAX_DEPTH_EXCEEDED (or with NODE_CAPACITY_EXCEEDED if
-    # the nodes run out first).
-
-    # All node and particle indices are int32, like the index arrays of the
-    # tree; with x64 enabled, the fori_loop counter would be int64.
-    particle = jnp.asarray(particle, dtype=jnp.int32)
-    # The particle and its position do not change during the loops, so they
-    # are closed over instead of being carried in the loop state.
-    position = positions[particle]
     max_nodes = tree.children.shape[0]
-    max_depth = tree.max_depth
+    num_particles = sorted_paths.shape[1]
+    # A particle shares its cell at depth k with another one, which must be a
+    # neighbour in the sorted order, if this depth is at least k.
+    deepest_shared = jnp.maximum(shared_with_previous, shared_with_next)
+    last_depth = jnp.max(deepest_shared)
+    all_slots = jnp.arange(4, dtype=jnp.int32)
+    # _child_geometry() for every particle's cell and all four slots.
+    geometry_of_children = jax.vmap(jax.vmap(_child_geometry, in_axes=(None, None, 0)), in_axes=(0, 0, None))
 
-    def must_and_can_subdivide(state: _SubdivisionState) -> Bool[Array, ""]:
-        # A subdivision creates four children one level deeper, so check both
-        # limits before writing anything. JAX does not raise on out-of-bounds
-        # indices: an unchecked subdivision beyond max_nodes would drop its
-        # writes and lose particles without an error.
-        tree = state.tree
-        is_occupied = tree.particle_index[state.leaf] != -1
-        can_subdivide = (state.depth < max_depth) & (tree.num_nodes + 4 <= max_nodes)
-        return ~tree.failed & is_occupied & can_subdivide
+    def has_cells_to_subdivide(state: _CreationState) -> Bool[Array, ""]:
+        return ~state.tree.failed & (state.depth <= last_depth)
 
-    def subdivide(state: _SubdivisionState) -> _SubdivisionState:
-        tree, leaf = state.tree, state.leaf
+    def subdivide_level(state: _CreationState) -> _CreationState:
+        tree, depth, node = state.tree, state.depth, state.node
 
-        # The four children are appended in slot order: the child in slot s is
-        # node first_child + s. An explicit int32 dtype, because with x64
-        # enabled jnp.arange gives int64, and the dtypes of a loop state must
-        # not change.
-        first_child = tree.num_nodes
-        new_child_indices = first_child + jnp.arange(4, dtype=jnp.int32)
+        is_subdivided = deepest_shared >= depth
+        # The first particle of each subdivided cell represents the cell. An
+        # index of max_nodes is out of bounds, and mode="drop" discards it.
+        is_first = (shared_with_next >= depth) & (shared_with_previous < depth)
+        cell = jnp.where(is_first, node, max_nodes)
 
-        parent_center = tree.center[leaf]
-        existing_particle = tree.particle_index[leaf]
-        existing_slot = _child_slot(positions[existing_particle], parent_center)
-        particle_slot = _child_slot(position, parent_center)
+        # The children follow the existing nodes, cell by cell and in slot
+        # order. All indices are int32, also with x64 enabled, because the
+        # dtypes of a loop state must not change.
+        num_cells = jnp.cumsum(is_first, dtype=jnp.int32)
+        first_child = tree.num_nodes + 4 * (num_cells - 1)
+        children = first_child[:, None] + all_slots
+        child_centers, child_half_widths = geometry_of_children(tree.center[node], tree.half_width[node], all_slots)
+        new_nodes = jnp.where(is_first[:, None], children, max_nodes)
 
-        # _child_geometry() for each of the four slots. The slots are static,
-        # so a Python loop is enough.
-        geometries = [_child_geometry(parent_center, tree.half_width[leaf], slot) for slot in range(4)]
-        child_centers = jnp.stack([center for center, _ in geometries])
-        child_half_widths = jnp.stack([half_width for _, half_width in geometries])
-
-        new_tree = dataclasses.replace(
+        tree = dataclasses.replace(
             tree,
-            # The parent now points to its four children.
-            children=tree.children.at[leaf].set(new_child_indices),
-            # The existing particle moves from the parent into its child.
-            particle_index=(
-                tree.particle_index.at[leaf].set(-1).at[new_child_indices[existing_slot]].set(existing_particle)
-            ),
-            center=tree.center.at[new_child_indices].set(child_centers),
-            half_width=tree.half_width.at[new_child_indices].set(child_half_widths),
-            num_nodes=tree.num_nodes + 4,
+            children=tree.children.at[cell].set(children, mode="drop"),
+            center=tree.center.at[new_nodes].set(child_centers, mode="drop"),
+            half_width=tree.half_width.at[new_nodes].set(child_half_widths, mode="drop"),
+            num_nodes=tree.num_nodes + 4 * num_cells[-1],
+        )
+        return _CreationState(
+            tree=tree,
+            depth=depth + 1,
+            node=jnp.where(is_subdivided, first_child + sorted_paths[depth], node),
+            subdivided=state.subdivided.at[depth].set(cell),
         )
 
-        # Continue with the particle in its child. That leaf is empty, or
-        # occupied again if the existing particle went into the same slot.
-        return _SubdivisionState(tree=new_tree, leaf=new_child_indices[particle_slot], depth=state.depth + 1)
-
-    leaf, depth = _find_leaf(tree, position)
-    tree, leaf, depth = jax.lax.while_loop(
-        must_and_can_subdivide, subdivide, _SubdivisionState(tree=tree, leaf=leaf, depth=depth)
+    initial_state = _CreationState(
+        tree=tree,
+        depth=jnp.array(0, dtype=jnp.int32),
+        node=jnp.zeros(num_particles, dtype=jnp.int32),
+        subdivided=jnp.full(sorted_paths.shape, max_nodes, dtype=jnp.int32),
     )
-
-    # The loop ends at an empty leaf, at a limit, or at once if the tree had
-    # already failed. Only an empty leaf of an intact tree takes the particle;
-    # otherwise the leaf keeps its entry.
-    leaf_particle = tree.particle_index[leaf]
-    is_empty = leaf_particle == -1
-    particle_index = tree.particle_index.at[leaf].set(jnp.where(is_empty & ~tree.failed, particle, leaf_particle))
-
-    # A leaf that is still occupied means that a limit was reached. At
-    # max_depth, more nodes would not help, so the depth failure takes
-    # precedence when both limits are reached.
-    limit_status = jnp.where(
-        depth >= max_depth,
-        int(TreeStatus.MAX_DEPTH_EXCEEDED),
-        int(TreeStatus.NODE_CAPACITY_EXCEEDED),
-    ).astype(jnp.int32)
-    status = jnp.where(is_empty | tree.failed, tree.status, limit_status)
-
-    return dataclasses.replace(tree, particle_index=particle_index, status=status)
+    return jax.lax.while_loop(has_cells_to_subdivide, subdivide_level, initial_state)
 
 
-def _compute_moments(
+def _fill_leaves(
     tree: SpatialTree,
+    leaf: Integer[Array, " particle"],
+    particle: Integer[Array, " particle"],
     positions: Float[Array, "particle 2"],
     masses: Float[Array, " particle"],
 ) -> SpatialTree:
-    """Return ``tree`` with the mass and centre of mass of every node.
+    """Store every particle in its leaf, unless ``tree`` failed.
 
-    An occupied leaf takes its particle's mass and position, so its centre of
-    mass is exact rather than ``m * x / m``. Every internal node sums over its
-    children. Children have higher indices than their parent, so a sweep from
-    the last node in use back to the root reaches every node after its
-    children.
+    The leaf takes the particle's mass and position, so its centre of mass is
+    exact rather than ``m * x / m``. All other nodes get their geometric
+    centre, which is final for empty leaves.
     """
-    occupied = tree.particle_index != -1
-    # An index of -1 would wrap around to the last particle, so unoccupied
-    # nodes read particle 0 instead, and the where() discards it.
-    particle = jnp.where(occupied, tree.particle_index, 0)
-    mass = jnp.where(occupied, masses[particle], 0)
-    center_of_mass = jnp.where(occupied[:, None], positions[particle], tree.center)
+    # Without nodes below the root, all particles of a failed tree would end
+    # up in the root.
+    leaf = jnp.where(tree.failed, tree.children.shape[0], leaf)
+    return dataclasses.replace(
+        tree,
+        particle_index=tree.particle_index.at[leaf].set(particle, mode="drop"),
+        mass=tree.mass.at[leaf].set(masses[particle], mode="drop"),
+        center_of_mass=tree.center.at[leaf].set(positions[particle], mode="drop"),
+    )
 
-    def body(
+
+def _sum_moments(
+    tree: SpatialTree, subdivided: Integer[Array, "level particle"], num_levels: Integer[Array, ""]
+) -> SpatialTree:
+    """Return ``tree`` with the mass and centre of mass of every subdivided cell.
+
+    ``subdivided`` lists these cells for each of the first ``num_levels``
+    depths. Every cell sums over its children, from the deepest level to the
+    root. Summing over the particles of each cell instead would save this pass,
+    but its rounding error grows with the number of particles: to 1e-4 of the
+    mass for 65536 equal masses in float32.
+    """
+
+    def sum_over_children(
         i: Integer[Array, ""], moments: tuple[Float[Array, " node"], Float[Array, "node 2"]]
     ) -> tuple[Float[Array, " node"], Float[Array, "node 2"]]:
         mass, center_of_mass = moments
-        node = tree.num_nodes - 1 - i
-        children = tree.children[node]
-        is_internal = jnp.any(children != -1)
+        cell = subdivided[num_levels - 1 - i]
+        # Entries without a cell read the last node here, and mode="drop"
+        # discards the result below.
+        children = tree.children.at[cell].get(mode="clip")
 
-        # For a leaf, the row of -1 would read the last node; the result is
-        # discarded below, and the leaf keeps its values from above.
         child_mass = mass[children]
-        total_mass = jnp.sum(child_mass)
-        first_moment = jnp.sum(child_mass[:, None] * center_of_mass[children], axis=0)
-        # With positive masses, every internal node has mass. The inner
-        # where() keeps 0 / 0 out of the computation, and its derivatives.
-        has_mass = total_mass > 0
-        node_center_of_mass = jnp.where(has_mass, first_moment / jnp.where(has_mass, total_mass, 1), tree.center[node])
-
-        mass = mass.at[node].set(jnp.where(is_internal, total_mass, mass[node]))
-        center_of_mass = center_of_mass.at[node].set(jnp.where(is_internal, node_center_of_mass, center_of_mass[node]))
+        total_mass = jnp.sum(child_mass, axis=1)
+        first_moment = jnp.sum(child_mass[..., None] * center_of_mass[children], axis=1)
+        # With positive masses, every subdivided cell has mass. The where()
+        # keeps 0 / 0 out of the discarded entries, and of their derivatives.
+        divisor = jnp.where(total_mass > 0, total_mass, 1)
+        mass = mass.at[cell].set(total_mass, mode="drop")
+        center_of_mass = center_of_mass.at[cell].set(first_moment / divisor[:, None], mode="drop")
         return mass, center_of_mass
 
-    # Only the nodes in use are swept. num_nodes is traced, so the fori_loop
-    # becomes a while_loop: forward-mode derivatives only, like the insertion.
-    mass, center_of_mass = jax.lax.fori_loop(0, tree.num_nodes, body, (mass, center_of_mass))
+    # num_levels is traced, so the fori_loop becomes a while_loop: forward-mode
+    # derivatives only, like the creation of the nodes.
+    mass, center_of_mass = jax.lax.fori_loop(0, num_levels, sum_over_children, (tree.mass, tree.center_of_mass))
     return dataclasses.replace(tree, mass=mass, center_of_mass=center_of_mass)
 
 
@@ -392,16 +409,17 @@ def build_tree(
 
     ``max_nodes`` is the node capacity, including the root. The root has
     depth 0, and ``max_depth`` is the depth of the deepest node that may be
-    created. If a limit is reached, the status is ``NODE_CAPACITY_EXCEEDED``
-    or ``MAX_DEPTH_EXCEEDED``, and construction stops at that particle.
+    created. If particles still share a cell at ``max_depth``, the status is
+    ``MAX_DEPTH_EXCEEDED``, whatever ``max_nodes`` is. Otherwise, if the tree
+    needs more than ``max_nodes`` nodes, it is ``NODE_CAPACITY_EXCEEDED``.
 
     Wrong shapes or dtypes and invalid limits raise at trace time. Invalid
     values cannot raise under ``jit``, so they set the status instead, in this
     order of priority: ``NON_FINITE_POSITIONS``, ``INVALID_ROOT``,
-    ``PARTICLE_OUTSIDE_ROOT``. Construction then inserts no particle.
+    ``PARTICLE_OUTSIDE_ROOT``. They take precedence over both limits.
 
-    The moments of a failed tree cover only the particles inserted before the
-    failure. A failed tree must not be used for forces.
+    A failed tree contains only the root, without particles and without mass.
+    It must not be used for forces.
     """
     # Static checks: shapes, dtypes and the limits are known at trace time.
     positions = _checked_positions(positions)
@@ -419,21 +437,39 @@ def build_tree(
         max_depth=max_depth,
     )
 
-    # Value checks become the initial status. A tree whose status is not
-    # SUCCESS inserts nothing, because the insertion loop stops at failure.
-    tree = dataclasses.replace(tree, status=_input_status(positions, tree.center[0], tree.half_width[0]))
+    input_status = _input_status(positions, tree.center[0], tree.half_width[0])
 
-    # Without particles, there is nothing to insert, and the massless root of
-    # _empty_tree() is already complete. Neither loop can even be traced then:
-    # both index into the empty particle arrays.
+    # Without particles, the massless root of _empty_tree() is already
+    # complete, and there is nothing to sort.
     if positions.shape[0] == 0:
-        return tree
+        return dataclasses.replace(tree, status=input_status)
 
-    def body(i: Integer[Array, ""], current: SpatialTree) -> SpatialTree:
-        return _insert_particle(current, positions, i)
+    paths = _particle_paths(positions, tree.center[0], tree.half_width[0], max_depth)
+    order = _path_order(paths)
+    paths = paths[:, order]
+    shared_with_previous, shared_with_next = _deepest_shared_cells(paths)
 
-    tree = jax.lax.fori_loop(0, positions.shape[0], body, tree)
-    return _compute_moments(tree, positions, masses)
+    # Both limits are checked before any node is written. Every subdivided
+    # cell is counted once, at its first particle: that particle shares the
+    # cell with its successor, but not with its predecessor.
+    num_subdivided = jnp.sum(jnp.maximum(shared_with_next - shared_with_previous, 0), dtype=jnp.int32)
+    # jnp.select takes the first true condition. Paths of invalid input are
+    # meaningless, so the input comes first. At max_depth, more nodes would
+    # not help, so the depth comes before the capacity.
+    status = jnp.select(
+        [
+            input_status != int(TreeStatus.SUCCESS),
+            jnp.any(shared_with_next == max_depth),
+            1 + 4 * num_subdivided > max_nodes,
+        ],
+        [input_status, int(TreeStatus.MAX_DEPTH_EXCEEDED), int(TreeStatus.NODE_CAPACITY_EXCEEDED)],
+        default=int(TreeStatus.SUCCESS),
+    ).astype(jnp.int32)
+    tree = dataclasses.replace(tree, status=status)
+
+    tree, num_levels, leaf, subdivided = _create_nodes(tree, paths, shared_with_previous, shared_with_next)
+    tree = _fill_leaves(tree, leaf, order, positions, masses)
+    return _sum_moments(tree, subdivided, num_levels)
 
 
 def bounding_square(positions: Float[Array, "particle 2"]) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
@@ -532,8 +568,7 @@ def tree_forces(
     # to k, and pushes at most four children. Only cells with children are
     # pushed, and they lie above max_depth, so 3 * max_depth - 2 entries
     # suffice (1 for max_depth = 1, where only the root is ever pushed); a
-    # full tree reaches that bound. The bound holds for every tree, also a
-    # failed one, because construction never goes deeper than max_depth.
+    # full tree reaches that bound. In a failed tree, no cell has children.
     # 1 + 3 * max_depth is the simpler expression (#99), three entries larger.
     stack_size = 1 + 3 * tree.max_depth
     # A root without children (N = 1) holds the target itself.

@@ -373,14 +373,15 @@ Only the masses are required. ``reference_potential()`` returns
 softening, so the model and its approximation cannot disagree. The
 :doc:`../examples/barnes_hut_cluster` example simulates a star cluster.
 
-**When to use it.** This version is a correct and tested reference
-implementation, not a fast one. On a CPU, direct summation was more than ten
-times faster for 1024 particles and about three times faster for 16384, the
-largest number we compared. Almost all of that time goes into building the
-tree, because the particles are inserted one by one. The advantage today is
-memory: about 20 MB instead of 1 GB for 16384 particles, because
-``gravitational_potential`` stores all pairs. The scripts and the full results
-are in the `benchmarks directory
+**When to use it.** Barnes--Hut pays off for about ten thousand particles or
+more. We compared it with direct summation on a CPU, in single precision and
+with the default opening angle. For 1024 particles, direct summation was
+several times faster. For 4096 particles, the faster method depended on the
+version of JAX. For 16384 particles, Barnes--Hut was four to eight times faster.
+It also needs much less memory, about 20 MB instead of 1 GB for 16384 particles,
+because ``gravitational_potential`` stores all pairs. Most of the time goes into
+the walk through the tree, and building the tree takes about a tenth. The
+scripts and the full results are in the `benchmarks directory
 <https://github.com/JaLuka98/CPax/tree/main/benchmarks>`_ of the repository.
 
 Accuracy and the opening angle
@@ -476,7 +477,8 @@ its neighbours adds about ``4 * log2(k)`` nodes.
 The number of nodes changes as the particles move, so the initial positions do
 not tell you how many a simulation will need. If the default is not enough,
 ``worst_case_max_nodes`` returns a capacity that suffices for all positions. It
-is several times larger than the default and makes building the tree slower:
+is several times larger than the default, so a force evaluation needs more
+memory and takes somewhat longer, especially under ``jax.vmap``:
 
 .. code-block:: python
 
@@ -487,8 +489,8 @@ A tree that cannot be built raises an error that names the cause:
 
 * **Node capacity exceeded:** increase ``max_nodes``.
 * **Maximum depth exceeded:** two particles coincide or are too close to be
-  separated, which softening does not change. If they are distinct, increase
-  ``max_depth`` or use double precision.
+  separated. Neither more nodes nor softening changes that. If they are
+  distinct, increase ``max_depth`` or use double precision.
 
 The cause depends on the positions, so the error appears while the compiled
 code runs. This has some consequences:
@@ -521,8 +523,8 @@ example, these are the squares of all occupied leaves, ready for plotting:
    lower_left = tree.center[occupied] - side[:, None] / 2
 
 Unlike a force evaluation, ``build_tree`` does not raise an error if the tree
-cannot be built: ``tree.status`` names the cause. Use ``equinox.filter_jit`` to
-compile it.
+cannot be built: ``tree.status`` names the cause, and the tree contains only its
+root. Use ``equinox.filter_jit`` to compile it.
 
 Derivatives
 ~~~~~~~~~~~

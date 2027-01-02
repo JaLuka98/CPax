@@ -288,7 +288,7 @@ def test_default_capacity_fits_typical_configurations(kind):
 
 
 @pytest.mark.parametrize("count", [2, 64])
-def test_a_coincident_pair_reaches_the_depth_limit_before_the_default_capacity(count):
+def test_a_coincident_pair_is_a_depth_failure_at_the_default_capacity(count):
     # The depth failure names the actual problem; more nodes would not help.
     q, masses = clustered(count, 13)
     tree = eqx.filter_jit(BarnesHutGravity(masses).build_tree)(q.at[1].set(q[0]))
@@ -343,6 +343,8 @@ def test_worst_case_capacity_rejects_invalid_arguments(arguments):
 FAILURES = [
     pytest.param({"max_nodes": 4}, SEPARATE, r"node capacity exceeded.*max_nodes=4 .*; 189 is enough", id="nodes"),
     pytest.param({"max_depth": 9}, COINCIDENT, r"maximum depth exceeded.*max_depth=9\..*coincide", id="depth"),
+    # More nodes would not help, so the message must not ask for them.
+    pytest.param({"max_nodes": 4}, COINCIDENT, r"maximum depth exceeded.*coincide", id="depth-with-few-nodes"),
     pytest.param(
         # The extreme particles lie at plus and minus the largest float32.
         {},
