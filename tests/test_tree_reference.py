@@ -90,7 +90,10 @@ def assert_same_tree(tree, reference, positions):
 def test_tree_is_the_same_as_by_insertion(kind, count, dtype):
     with jax.enable_x64(dtype == np.float64):
         max_depth = default_depth(dtype)
-        limits = {"max_nodes": BarnesHutGravity.worst_case_max_nodes(count, max_depth), "max_depth": max_depth}
+        limits = {
+            "max_nodes": BarnesHutGravity.worst_case_max_nodes(count, max_depth=max_depth),
+            "max_depth": max_depth,
+        }
         for seed in range(3):
             positions, masses = (jnp.asarray(values, dtype=dtype) for values in sample(kind, count, seed))
             root = root_of(kind, positions)

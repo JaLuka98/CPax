@@ -34,8 +34,10 @@ def require_callable(name: str, value: Any, *, optional: bool = False) -> None:
         raise TypeError(f"{name} must be callable or None." if optional else f"{name} must be callable.")
 
 
-def _finite_real_scalar(value: float | jax.Array, message: str, *, allow_zero: bool) -> float:
-    """Return a concrete finite real scalar that is positive, or nonnegative if allowed."""
+def _finite_real_scalar(
+    value: float | jax.Array, message: str, *, allow_zero: bool, allow_negative: bool = False
+) -> float:
+    """Return a concrete finite real scalar that is positive, or also zero or negative if allowed."""
     try:
         array = np.asarray(value)
     except (TypeError, ValueError) as exc:
@@ -44,11 +46,17 @@ def _finite_real_scalar(value: float | jax.Array, message: str, *, allow_zero: b
         array.ndim != 0
         or array.dtype.kind not in "iuf"
         or not np.isfinite(array)
-        or array < 0
+        or (array < 0 and not allow_negative)
         or (array == 0 and not allow_zero)
     ):
         raise ValueError(message)
     return float(array)
+
+
+def finite_real(name: str, value: float | jax.Array) -> None:
+    """Validate a finite real scalar of either sign when it is concrete."""
+    if not isinstance(value, Tracer):
+        _finite_real_scalar(value, f"{name} must be a finite real scalar.", allow_zero=True, allow_negative=True)
 
 
 def positive_real(name: str, value: float | jax.Array) -> None:

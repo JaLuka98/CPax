@@ -85,7 +85,8 @@ Saving only the final state is also the default (``saveat=None``).
 ``SaveAt.at`` requires finite, strictly increasing times within the
 problem interval.
 
-For fixed-step integration, explicitly supply a step-size controller:
+For fixed-step integration, explicitly supply a step-size controller. If the
+interval needs more than the default of 4096 steps, raise ``max_steps`` as well:
 
 .. code-block:: python
 
@@ -94,6 +95,7 @@ For fixed-step integration, explicitly supply a step-size controller:
        solver=diffrax.Euler(),
        stepsize_controller=diffrax.ConstantStepSize(),
        dt0=0.001,
+       max_steps=10_000,
        saveat=cpax.SaveAt.linspace(501),
    )
 

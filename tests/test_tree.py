@@ -74,7 +74,7 @@ def assert_valid_tree(tree, positions, *, atol=0.0):
     ``atol`` allows for rounding of the child centres when the root is not dyadic.
     """
     assert int(tree.status) == TreeStatus.SUCCESS
-    assert not bool(tree.failed)
+    assert bool(tree.is_success)
 
     children = np.asarray(tree.children)
     particle_index = np.asarray(tree.particle_index)
@@ -137,7 +137,7 @@ def assert_valid_tree(tree, positions, *, atol=0.0):
 
 def assert_only_the_root(tree):
     """Check that a failed tree consists of its root, without particles and without mass."""
-    assert bool(tree.failed)
+    assert not bool(tree.is_success)
     assert int(tree.num_nodes) == 1
     np.testing.assert_array_equal(tree.children, -1)
     np.testing.assert_array_equal(tree.particle_index, -1)

@@ -9,6 +9,7 @@ from cpax._validation import (
     as_array,
     concrete_nonnegative_real,
     enum_code,
+    finite_real,
     nonnegative_real,
     positive_integer,
     positive_real,
@@ -46,6 +47,36 @@ def test_positive_real_defers_traced_values():
         return value
 
     assert float(jax.jit(check)(-1.0)) == -1.0
+
+
+@pytest.mark.parametrize("value", [-2, -1e-3, 0, 1.0, np.float32(0.5), jnp.asarray(-3.0)])
+def test_finite_real_accepts_scalars_of_either_sign(value):
+    finite_real("gravitational_constant", value)
+
+
+@pytest.mark.parametrize(
+    ("value", "exception"),
+    [
+        (float("nan"), ValueError),
+        (float("-inf"), ValueError),
+        (True, ValueError),
+        (None, ValueError),
+        (1.0j, ValueError),
+        (jnp.asarray([1.0]), ValueError),
+        ([1.0, [2.0]], TypeError),
+    ],
+)
+def test_finite_real_rejects_invalid_scalars(value, exception):
+    with pytest.raises(exception, match="gravitational_constant must be a finite real scalar"):
+        finite_real("gravitational_constant", value)
+
+
+def test_finite_real_defers_traced_values():
+    def check(value):
+        finite_real("gravitational_constant", value)
+        return value
+
+    assert np.isnan(jax.jit(check)(jnp.nan))
 
 
 @pytest.mark.parametrize("value", [0, 0.0, 1e-3, np.float32(0.5), jnp.asarray(3.0)])
