@@ -57,6 +57,12 @@ def positive_real(name: str, value: float | jax.Array) -> None:
         _finite_real_scalar(value, f"{name} must be a positive finite real scalar.", allow_zero=False)
 
 
+def nonnegative_real(name: str, value: float | jax.Array) -> None:
+    """Validate a nonnegative finite real scalar when it is concrete."""
+    if not isinstance(value, Tracer):
+        _finite_real_scalar(value, f"{name} must be a nonnegative finite real scalar.", allow_zero=True)
+
+
 def concrete_nonnegative_real(name: str, value: float | jax.Array) -> float:
     """Return a concrete nonnegative finite real scalar configuration value."""
     message = f"{name} must be a concrete nonnegative finite real scalar."

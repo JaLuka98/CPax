@@ -9,6 +9,7 @@ from cpax._validation import (
     as_array,
     concrete_nonnegative_real,
     enum_code,
+    nonnegative_real,
     positive_integer,
     positive_real,
     require_callable,
@@ -42,6 +43,35 @@ def test_positive_real_rejects_invalid_scalars(value, exception):
 def test_positive_real_defers_traced_values():
     def check(value):
         positive_real("dt0", value)
+        return value
+
+    assert float(jax.jit(check)(-1.0)) == -1.0
+
+
+@pytest.mark.parametrize("value", [0, 0.0, 1e-3, np.float32(0.5), jnp.asarray(3.0)])
+def test_nonnegative_real_accepts_zero_and_positive_scalars(value):
+    nonnegative_real("opening_angle", value)
+
+
+@pytest.mark.parametrize(
+    ("value", "exception"),
+    [
+        (-1e-12, ValueError),
+        (float("nan"), ValueError),
+        (float("inf"), ValueError),
+        (True, ValueError),
+        (jnp.asarray([1.0]), ValueError),
+        ([1.0, [2.0]], TypeError),
+    ],
+)
+def test_nonnegative_real_rejects_invalid_scalars(value, exception):
+    with pytest.raises(exception, match="opening_angle must be a nonnegative finite real scalar"):
+        nonnegative_real("opening_angle", value)
+
+
+def test_nonnegative_real_defers_traced_values():
+    def check(value):
+        nonnegative_real("opening_angle", value)
         return value
 
     assert float(jax.jit(check)(-1.0)) == -1.0
