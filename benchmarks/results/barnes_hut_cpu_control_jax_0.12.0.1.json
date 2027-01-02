@@ -1,0 +1,562 @@
+{
+  "python": "3.12.15",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "jax_version": "0.12.0.1",
+  "jaxlib_version": "0.11.2",
+  "jax_enable_x64": false,
+  "devices": [
+    "cpu:0"
+  ],
+  "backend": "cpu",
+  "note": "Times include dispatch and synchronisation; compiler memory is not peak RSS/device memory.",
+  "cases": [
+    {
+      "distribution": "uniform",
+      "size": 4096,
+      "dtype": "float32",
+      "num_nodes": 11945,
+      "max_nodes": 32865,
+      "methods": {
+        "direct": {
+          "compile_ms_median": 64.83366701286286,
+          "compile_ms_range": [
+            63.760792021639645,
+            66.98500004131347
+          ],
+          "evaluation_us_median": 62182.06201447174,
+          "evaluation_us_range": [
+            55347.97953441739,
+            66739.72948919982
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 32768,
+            "output_size_in_bytes": 32768,
+            "temp_size_in_bytes": 67108864,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8,
+          "force_error": {
+            "median": 1.1063305904565937e-07,
+            "p99": 9.084601683776162e-07,
+            "max": 3.976893387502254e-06
+          }
+        },
+        "blocked": {
+          "compile_ms_median": 89.10491701681167,
+          "compile_ms_range": [
+            86.57054207287729,
+            108.63941698335111
+          ],
+          "evaluation_us_median": 58775.56244377047,
+          "evaluation_us_range": [
+            57161.104516126215,
+            59576.29199838266
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 32768,
+            "output_size_in_bytes": 32768,
+            "temp_size_in_bytes": 3163040,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8,
+          "force_error": {
+            "median": 8.502981417241802e-07,
+            "p99": 4.355544855253734e-06,
+            "max": 4.7878046040502355e-05
+          }
+        },
+        "barnes-hut 0.5": {
+          "compile_ms_median": 673.3039579121396,
+          "compile_ms_range": [
+            660.106125054881,
+            775.3965420415625
+          ],
+          "evaluation_us_median": 77355.25001771748,
+          "evaluation_us_range": [
+            73698.68800742552,
+            78198.02052108571
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 32768,
+            "output_size_in_bytes": 32768,
+            "temp_size_in_bytes": 4805240,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8,
+          "force_error": {
+            "median": 0.008053134337693729,
+            "p99": 0.08343610834214656,
+            "max": 1.1754106013087828
+          }
+        },
+        "tree construction": {
+          "compile_ms_median": 453.9111249614507,
+          "compile_ms_range": [
+            444.11187490914017,
+            455.3460000315681
+          ],
+          "evaluation_us_median": 6734.81251578778,
+          "evaluation_us_range": [
+            6534.332933370024,
+            6847.436947282404
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 32768,
+            "output_size_in_bytes": 1446132,
+            "temp_size_in_bytes": 2228920,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8
+        },
+        "traversal 0.5": {
+          "compile_ms_median": 265.697667025961,
+          "compile_ms_range": [
+            253.83337505627424,
+            266.3528340635821
+          ],
+          "evaluation_us_median": 64113.56251919642,
+          "evaluation_us_range": [
+            63461.270940024406,
+            65073.1660425663
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 1478828,
+            "output_size_in_bytes": 32768,
+            "temp_size_in_bytes": 3244120,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8
+        }
+      }
+    },
+    {
+      "distribution": "uniform",
+      "size": 16384,
+      "dtype": "float32",
+      "num_nodes": 47721,
+      "max_nodes": 131169,
+      "methods": {
+        "direct": {
+          "compile_ms_median": 66.52995897457004,
+          "compile_ms_range": [
+            65.01000002026558,
+            67.34858301933855
+          ],
+          "evaluation_us_median": 997421.8540010042,
+          "evaluation_us_range": [
+            909043.4789541177,
+            1036297.9585188441
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 131072,
+            "output_size_in_bytes": 131072,
+            "temp_size_in_bytes": 1073741824,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 2,
+          "force_error": {
+            "median": 1.12200354680687e-07,
+            "p99": 9.081850273919591e-07,
+            "max": 4.517490353898412e-05
+          }
+        },
+        "blocked": {
+          "compile_ms_median": 91.93129104096442,
+          "compile_ms_range": [
+            91.14150004461408,
+            95.88150004856288
+          ],
+          "evaluation_us_median": 944631.6665271297,
+          "evaluation_us_range": [
+            903524.0835510194,
+            998620.3334992751
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 131072,
+            "output_size_in_bytes": 131072,
+            "temp_size_in_bytes": 12649376,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 2,
+          "force_error": {
+            "median": 7.86126086564736e-07,
+            "p99": 6.20829663847078e-06,
+            "max": 0.00025295978866566904
+          }
+        },
+        "barnes-hut 0.5": {
+          "compile_ms_median": 686.8172499816865,
+          "compile_ms_range": [
+            635.7242079684511,
+            713.5443749139085
+          ],
+          "evaluation_us_median": 168698.04193265736,
+          "evaluation_us_range": [
+            168068.1670550257,
+            177617.79099237174
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 131072,
+            "output_size_in_bytes": 131072,
+            "temp_size_in_bytes": 19206776,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 5,
+          "force_error": {
+            "median": 0.00888457746659592,
+            "p99": 0.0933535155842929,
+            "max": 14.153850498258981
+          }
+        },
+        "tree construction": {
+          "compile_ms_median": 460.50200005993247,
+          "compile_ms_range": [
+            456.24704100191593,
+            490.438292035833
+          ],
+          "evaluation_us_median": 23560.228990390897,
+          "evaluation_us_range": [
+            21799.85394468531,
+            23656.750039663166
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 131072,
+            "output_size_in_bytes": 5771508,
+            "temp_size_in_bytes": 8716856,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8
+        },
+        "traversal 0.5": {
+          "compile_ms_median": 278.75883399974555,
+          "compile_ms_range": [
+            268.118083011359,
+            283.08041591662914
+          ],
+          "evaluation_us_median": 152610.70849373937,
+          "evaluation_us_range": [
+            151110.00003525987,
+            153540.87500600144
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 5902508,
+            "output_size_in_bytes": 131072,
+            "temp_size_in_bytes": 12976216,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 6
+        }
+      }
+    },
+    {
+      "distribution": "plummer",
+      "size": 4096,
+      "dtype": "float32",
+      "num_nodes": 11845,
+      "max_nodes": 32865,
+      "methods": {
+        "direct": {
+          "compile_ms_median": 60.359499999322,
+          "compile_ms_range": [
+            60.33870799001306,
+            60.7117919716984
+          ],
+          "evaluation_us_median": 58562.74999678135,
+          "evaluation_us_range": [
+            57847.22900716588,
+            58633.20850767195
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 32768,
+            "output_size_in_bytes": 32768,
+            "temp_size_in_bytes": 67108864,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8,
+          "force_error": {
+            "median": 8.080421516521227e-08,
+            "p99": 7.449652313240743e-07,
+            "max": 3.5859103506785106e-06
+          }
+        },
+        "blocked": {
+          "compile_ms_median": 95.46524996403605,
+          "compile_ms_range": [
+            82.09275000263005,
+            111.67087499052286
+          ],
+          "evaluation_us_median": 56973.47951354459,
+          "evaluation_us_range": [
+            56092.06249937415,
+            61825.50004450604
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 32768,
+            "output_size_in_bytes": 32768,
+            "temp_size_in_bytes": 3163040,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8,
+          "force_error": {
+            "median": 7.837194256514897e-07,
+            "p99": 3.6639764424544237e-06,
+            "max": 1.284968458433123e-05
+          }
+        },
+        "barnes-hut 0.5": {
+          "compile_ms_median": 650.8992079179734,
+          "compile_ms_range": [
+            614.2181659815833,
+            669.5207499433309
+          ],
+          "evaluation_us_median": 97440.87496073917,
+          "evaluation_us_range": [
+            94108.85395482183,
+            103974.54199846834
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 32768,
+            "output_size_in_bytes": 32768,
+            "temp_size_in_bytes": 4805240,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8,
+          "force_error": {
+            "median": 0.011344216120508975,
+            "p99": 0.07218718076024608,
+            "max": 0.2869340870203556
+          }
+        },
+        "tree construction": {
+          "compile_ms_median": 633.870083023794,
+          "compile_ms_range": [
+            501.58079201355577,
+            769.0720000537112
+          ],
+          "evaluation_us_median": 7835.604017600417,
+          "evaluation_us_range": [
+            6767.479004338384,
+            8754.22905664891
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 32768,
+            "output_size_in_bytes": 1446132,
+            "temp_size_in_bytes": 2228920,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8
+        },
+        "traversal 0.5": {
+          "compile_ms_median": 269.42841708660126,
+          "compile_ms_range": [
+            262.48274999670684,
+            292.95645793899894
+          ],
+          "evaluation_us_median": 82548.95795835182,
+          "evaluation_us_range": [
+            82007.68753886223,
+            84774.91693338379
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 1478828,
+            "output_size_in_bytes": 32768,
+            "temp_size_in_bytes": 3244120,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8
+        }
+      }
+    },
+    {
+      "distribution": "plummer",
+      "size": 16384,
+      "dtype": "float32",
+      "num_nodes": 46917,
+      "max_nodes": 131169,
+      "methods": {
+        "direct": {
+          "compile_ms_median": 89.2834170954302,
+          "compile_ms_range": [
+            67.97475006897002,
+            92.95962506439537
+          ],
+          "evaluation_us_median": 945191.104488913,
+          "evaluation_us_range": [
+            927331.3750163652,
+            1002635.6874732301
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 131072,
+            "output_size_in_bytes": 131072,
+            "temp_size_in_bytes": 1073741824,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 2,
+          "force_error": {
+            "median": 7.894355237467958e-08,
+            "p99": 7.049634389399941e-07,
+            "max": 1.149091489205004e-05
+          }
+        },
+        "blocked": {
+          "compile_ms_median": 94.76366697344929,
+          "compile_ms_range": [
+            92.64541696757078,
+            100.757708074525
+          ],
+          "evaluation_us_median": 917512.4585162848,
+          "evaluation_us_range": [
+            888338.2080239244,
+            940031.8749831058
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 131072,
+            "output_size_in_bytes": 131072,
+            "temp_size_in_bytes": 12649376,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 2,
+          "force_error": {
+            "median": 6.136655609190832e-07,
+            "p99": 4.9008901186290066e-06,
+            "max": 5.5142932102824986e-05
+          }
+        },
+        "barnes-hut 0.5": {
+          "compile_ms_median": 694.1083749989048,
+          "compile_ms_range": [
+            627.66791600734,
+            720.7963750697672
+          ],
+          "evaluation_us_median": 222630.91651257128,
+          "evaluation_us_range": [
+            216497.39547865465,
+            255421.66701052338
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 131072,
+            "output_size_in_bytes": 131072,
+            "temp_size_in_bytes": 19206776,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 4,
+          "force_error": {
+            "median": 0.011846189205430405,
+            "p99": 0.07341632190489421,
+            "max": 0.7604366097678179
+          }
+        },
+        "tree construction": {
+          "compile_ms_median": 472.17904205899686,
+          "compile_ms_range": [
+            381.201040931046,
+            523.0627920245752
+          ],
+          "evaluation_us_median": 22598.333016503602,
+          "evaluation_us_range": [
+            22286.749503109604,
+            25857.125059701502
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 131072,
+            "output_size_in_bytes": 5771508,
+            "temp_size_in_bytes": 8716856,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 8
+        },
+        "traversal 0.5": {
+          "compile_ms_median": 293.1538330158219,
+          "compile_ms_range": [
+            277.1699590375647,
+            467.08100009709597
+          ],
+          "evaluation_us_median": 250628.22899781168,
+          "evaluation_us_range": [
+            194079.5414848253,
+            289512.47897930443
+          ],
+          "compiler_memory_bytes": {
+            "argument_size_in_bytes": 5902508,
+            "output_size_in_bytes": 131072,
+            "temp_size_in_bytes": 12976216,
+            "alias_size_in_bytes": 0
+          },
+          "repetitions": 4
+        }
+      }
+    }
+  ],
+  "scaling_exponents": [
+    {
+      "distribution": "uniform",
+      "method": "direct",
+      "from": 4096,
+      "to": 16384,
+      "exponent": 2.001816724911031
+    },
+    {
+      "distribution": "uniform",
+      "method": "blocked",
+      "from": 4096,
+      "to": 16384,
+      "exponent": 2.0032317772539585
+    },
+    {
+      "distribution": "uniform",
+      "method": "barnes-hut 0.5",
+      "from": 4096,
+      "to": 16384,
+      "exponent": 0.5624360570908038
+    },
+    {
+      "distribution": "uniform",
+      "method": "tree construction",
+      "from": 4096,
+      "to": 16384,
+      "exponent": 0.9033219359021997
+    },
+    {
+      "distribution": "uniform",
+      "method": "traversal 0.5",
+      "from": 4096,
+      "to": 16384,
+      "exponent": 0.6255773586170877
+    },
+    {
+      "distribution": "plummer",
+      "method": "direct",
+      "from": 4096,
+      "to": 16384,
+      "exponent": 2.0062754225561488
+    },
+    {
+      "distribution": "plummer",
+      "method": "blocked",
+      "from": 4096,
+      "to": 16384,
+      "exponent": 2.0046826624079763
+    },
+    {
+      "distribution": "plummer",
+      "method": "barnes-hut 0.5",
+      "from": 4096,
+      "to": 16384,
+      "exponent": 0.5960274795629384
+    },
+    {
+      "distribution": "plummer",
+      "method": "tree construction",
+      "from": 4096,
+      "to": 16384,
+      "exponent": 0.7640499794767193
+    },
+    {
+      "distribution": "plummer",
+      "method": "traversal 0.5",
+      "from": 4096,
+      "to": 16384,
+      "exponent": 0.8011135050231794
+    }
+  ]
+}

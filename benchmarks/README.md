@@ -44,8 +44,8 @@ these results (#126). All numbers, also for an opening angle of 1, are in
   **Direct in blocks** is the same sum, written by hand for 64 rows of pairs at a
   time; it is not part of CPax.
 - The last two columns are separate measurements of the two parts of Barnes–Hut.
-  Single times scatter by up to 20 %, for few particles even more, so the parts
-  do not add up exactly.
+  Single times scatter, so the two parts add up to between 0.6 and 1.4 times the
+  time of the whole.
 
 ### Force error and memory
 
@@ -71,24 +71,40 @@ errors. The last three columns are the compiler's estimates of the memory in MB.
    it is 6 to 8 times faster than the direct sum of CPax, and at N = 65536 more
    than 30 times faster than the direct sum in blocks. At N = 1024, the direct sum
    of CPax is still 4 to 7 times faster.
-   At N = 4096, the result depends on the JAX version. Barnes–Hut is 1.3 to 1.9
-   times faster here. With JAX 0.12.0.1 (jaxlib 0.11.2), the direct sum took about
-   28 instead of 80 ms in a control measurement and was 3 times faster than the same
-   Barnes–Hut code; at N = 16384, Barnes–Hut was 4 to 5 times faster there.
+   At N = 4096, neither method is clearly faster. Barnes–Hut is 1.3 to 1.9 times
+   faster in the table above, but not in every control run (see below).
 2. **The traversal now takes most of the time.** The tree construction takes 9 to
    14 % of a force evaluation for N ≥ 1024, and its time grows about like N.
 3. **The tree needs little memory**, but so does a direct sum in blocks. Low memory is
    an advantage only over the dense sum that CPax uses today.
 
-Compilation takes 40 to 90 ms for the direct sum of CPax and 0.4 to 0.6 s for
+Compilation takes 40 to 90 ms for the direct sum of CPax and 0.4 to 0.8 s for
 Barnes–Hut, without a clear dependence on N.
+
+### Control runs with two JAX versions
+
+The same code, measured with both versions in one session. Times in ms, opening
+angle 0.5, float32:
+
+| Particles | N | Direct, JAX 0.12.0.1 | Barnes–Hut, JAX 0.12.0.1 | Direct, JAX 0.12.2 | Barnes–Hut, JAX 0.12.2 |
+|---|---|---|---|---|---|
+| uniform | 4096 | 62 | 77 | 74 | 67 |
+| plummer | 4096 | 59 | 97 | 75 | 85 |
+| uniform | 16384 | 997 | 169 | 1030 | 144 |
+| plummer | 16384 | 945 | 223 | 1069 | 188 |
+
+The older version is paired with jaxlib 0.11.2. The reports are
+[`results/barnes_hut_cpu_control_jax_0.12.0.1.json`](results/barnes_hut_cpu_control_jax_0.12.0.1.json)
+and [`results/barnes_hut_cpu_control_jax_0.12.2.json`](results/barnes_hut_cpu_control_jax_0.12.2.json).
+The version changes the times by less than a factor of 1.3, and Barnes–Hut is 4 to
+7 times faster at N = 16384 with both.
 
 ### Spare node capacity
 
 The default of `max_nodes` has room for about 8 nodes per particle. A capacity
 for all positions (`BarnesHutGravity.worst_case_max_nodes`) makes a whole force
 evaluation slower, although the tree is the same. Measured for #126, each with 24
-alternating evaluations at an opening angle of 0.5:
+alternating evaluations at an opening angle of 0.5 (not stored as a report):
 
 | Particles | float32 | float64 |
 |---|---|---|
@@ -116,6 +132,7 @@ other. These times in ms are for an opening angle of 0.5 and float32:
 - The columns for JAX 0.12.0.1 (with jaxlib 0.11.2) are the original baseline. All
   its numbers are in [`results/barnes_hut_cpu.json`](results/barnes_hut_cpu.json).
 - The columns for JAX 0.12.2 are the same code, measured again right before #126.
+  They were not stored as a report.
   The newer compiler alone made the insertion 5 to 20 times faster, but its time
   still grew almost like N² for many particles.
 - For N ≥ 1024, the direct sums took 16 to 67 % longer in the new report than in
